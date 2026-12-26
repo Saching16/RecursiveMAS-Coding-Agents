@@ -21,6 +21,7 @@ import json
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 
 HERE = pathlib.Path(__file__).parent
@@ -41,7 +42,7 @@ def check(condition: bool, message: str) -> None:
 def run_tests(cwd: pathlib.Path) -> tuple[int, int, int]:
     """Returns (total, failures, errors) parsed from unittest's summary."""
     proc = subprocess.run(
-        ["python3", "-m", "unittest", "discover", "-s", "tests", "-t", "."],
+        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-t", "."],
         cwd=cwd,
         capture_output=True,
         text=True,

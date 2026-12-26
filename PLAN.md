@@ -13,6 +13,14 @@
 on `deepagents-latent-integration`. Gate 0.1 GREEN; see §1.2 for the live
 environment and §1 for the superseded local-Mac snapshot.
 
+> **Layout note (2026-12-26).** Ported from `deepagents-latent-integration` after the
+> inference code moved under `inference/`. Paths, line numbers and commands below use the
+> new layout; dated results are left as recorded and were obtained on the old one. That
+> branch's revisions of `PROPOSAL.md` and `experiments/`, including the new
+> `exp4-outer-recursive-delegation.md`, are **not** on `main` yet, so links to Exp 4 do not
+> resolve here and the Exp 0 doc still describes the topology §2 rules out. Where they
+> disagree, this file wins.
+
 ---
 
 ## 1. Verified environment snapshot
@@ -105,7 +113,7 @@ without an explicit wheel tag: a newer driver runs an older runtime, so no
 | `Mixture-Summarizer-Qwen3.5-2B` | 3.6 G |
 | `Mixture-Outerlinks` | 322 M |
 
-Fetched with three targeted `snapshot_repo` calls (`hf_resolver.py:11`), not
+Fetched with three targeted `snapshot_repo` calls (`inference/hf_resolver.py:11`), not
 `resolve_mas_paths` — see §2. Set `HF_HOME=/workspace/hf-cache` or they
 re-download to container disk.
 
@@ -169,7 +177,7 @@ differences:
   index *first* so it satisfies the pin, then install the rest. Do not edit the
   pin to paper over this.
 - **Device strings do not change.** PyTorch's ROCm build keeps the `cuda`
-  namespace via HIP; `inference_utils/` needs no edit.
+  namespace via HIP; `inference/inference_utils/` needs no edit.
 - **`release_resources`'s cache-emptying works there.** §4 flags that it only
   empties the CUDA cache, which frees nothing on MPS. On ROCm
   `torch.cuda.empty_cache()` maps to HIP.
@@ -228,10 +236,10 @@ This is the finding that most changes the plan, and it is not reflected in
 
 ### What edges actually exist
 
-`system_loader.py:78-100` enumerates every outer link in the release. Each one is
+`inference/system_loader.py:78-100` enumerates every outer link in the release. Each one is
 bound to an ordered **pair of specific checkpoints**, and `load_mas_system` hard-fails
 if the link's output width does not equal the target model's embedding width
-(`system_loader.py:213-217`).
+(`inference/system_loader.py:213-217`).
 
 | Family | Link key | Source → Target | Inner-adapter scope |
 |---|---|---|---|
@@ -267,7 +275,7 @@ This is a decision for §9, not something to leave implicit.
 
 Note that Binding A is **bidirectional**: `outer_2s` and `outer_s2` together form a
 closed worker ↔ orchestrator loop — the same shape as the release's own
-`num_recursive_rounds` feedback cycle (`inference_mas_mixture.py:754-776`). Exp 0–3 use
+`num_recursive_rounds` feedback cycle (`inference/inference_utils/inference_mas_mixture.py:754-776`). Exp 0–3 use
 only the forward direction (one-shot handoff); Exp 4
 ([`experiments/exp4-outer-recursive-delegation.md`](experiments/exp4-outer-recursive-delegation.md))
 iterates the loop. Gate 1 must load and smoke **both** directions so Exp 4 reuses the
@@ -275,7 +283,7 @@ backend instead of rewriting it.
 
 ### Do not call `resolve_mas_paths` / `load_mas_system`
 
-`resolve_mas_paths` snapshots **every** repo in a style spec (`system_loader.py:128-129`).
+`resolve_mas_paths` snapshots **every** repo in a style spec (`inference/system_loader.py:128-129`).
 For `mixture` that includes `Mixture-Science-BioMistral-7B` (~14 GB) and
 `Mixture-Math-DeepSeek-R1-Distill-Qwen-1.5B`, totalling roughly **27 GB** — more than the
 ~16 GiB free on this machine. `load_mas_system` then loads all four onto the device.
@@ -321,7 +329,7 @@ Earlier drafts of `PROPOSAL.md` and Exp 0 both said to call `run_hie_expert_late
 Verified signature and lifecycle:
 
 ```python
-# inference_utils/inference_mas_mixture.py:233-349
+# inference/inference_utils/inference_mas_mixture.py:233-349
 def run_hie_expert_latent_stage(
     stage_name: str,
     model_name_or_path: str,
@@ -345,19 +353,19 @@ lower-level primitives directly:
 
 | Primitive | Location |
 |---|---|
-| `load_agent_model_and_tokenizer` | `inference_utils/inference_mas.py:641` |
-| `release_resources` | `inference_utils/inference_mas.py:665` |
-| `run_inner_adapter` | `inference_utils/inference_mas.py:813` |
-| `run_outer_adapter` | `inference_utils/inference_mas.py:829` |
-| `autoregressive_latent_rollout` | `inference_utils/inference_mas.py:846` |
+| `load_agent_model_and_tokenizer` | `inference/inference_utils/inference_mas.py:734` |
+| `release_resources` | `inference/inference_utils/inference_mas.py:758` |
+| `run_inner_adapter` | `inference/inference_utils/inference_mas.py:906` |
+| `run_outer_adapter` | `inference/inference_utils/inference_mas.py:922` |
+| `autoregressive_latent_rollout` | `inference/inference_utils/inference_mas.py:939` |
 
 Treat `run_hie_expert_latent_stage` as the **reference implementation to mirror**,
-not the function to call. `experiments/exp0-harness-spike.md` Step 5 has been updated to
-match; if it drifts back, this section wins.
+not the function to call. `experiments/exp0-harness-spike.md` Step 5 on `main` still says to
+call it; this section wins.
 
 ### What the latent bundle actually is
 
-`autoregressive_latent_rollout` (`inference_mas.py:846-886`) returns
+`autoregressive_latent_rollout` (`inference_mas.py:939-1009`) returns
 `[batch, latent_steps, source_hidden]` — one hidden vector per rollout step. After
 `run_inner_adapter` and `run_outer_adapter` the per-sample bundle is
 `[latent_steps, target_hidden]`, i.e. **`latent_steps` synthetic embedding rows**.
@@ -373,7 +381,7 @@ Two consequences worth carrying into the experiment design:
 
 ### How the receiver consumes it
 
-`run_refiner_latent_stage:1140-1141` and `run_solver_latent_stage:1490-1507` show the
+`run_refiner_latent_stage:1263-1264` and `run_solver_latent_stage:1613-1630` show the
 whole injection pattern: render the prompt with a slot marker, split it with
 `split_prompt_ids_by_slots`, embed prefix and suffix, `torch.cat([prefix, latent, suffix])`,
 then `model.generate(inputs_embeds=..., attention_mask=...)`. `hf_chat_model.py` should
@@ -385,10 +393,10 @@ Rough edges to expect:
   `feedback_latents` bundle. If the orchestrator ever fans out to two subagents, the
   aggregation rule (concatenate along the sequence axis? drop all but the last?) is
   undefined by the release and must be a recorded design choice.
-- **`generate(inputs_embeds=...)` return format.** `inference_mas.py:1511-1517` uses
+- **`generate(inputs_embeds=...)` return format.** `inference_mas.py:1634-1640` uses
   `sequences.size(1) > max_new_tokens` to guess whether the prompt was echoed back.
   That heuristic is fragile; assert on it in Gate 1 rather than inheriting it silently.
-- **`release_resources` only empties the CUDA cache** (`inference_mas.py:665-671`).
+- **`release_resources` only empties the CUDA cache** (`inference_mas.py:758-764`).
   On MPS nothing is freed, which matters if the sidecar reloads models.
 
 ---
@@ -414,6 +422,7 @@ edit `requirements.txt` to match a broken local state.
 **Done when:**
 
 ```bash
+export PYTHONPATH="$PWD/inference"
 python -c "import modeling; import deepagents; print('ok')"
 python -c "from inference_utils.inference_mas import autoregressive_latent_rollout, run_outer_adapter; print('ok')"
 ```
@@ -639,13 +648,13 @@ Two salvaged modules are already in `integrations/deepagents_latent/`:
 
 ### Traps that do *not* apply to this repo
 
-Checked and clear, so don't spend Gate 0.1 time on them: `inference_utils/` and
-`modeling.py` use neither legacy tuple-cache indexing (`past[0][0]`) nor explicit
+Checked and clear, so don't spend Gate 0.1 time on them:
+`inference/inference_utils/` and `inference/modeling.py` use neither legacy tuple-cache indexing (`past[0][0]`) nor explicit
 `cache_position`, so the two transformers-5.x cache traps above are confined to new
 code. `requirements.txt` pins `transformers==5.3.0`; 5.17.0 also works for the
 non-RecursiveMAS pieces.
 
-### Measurements that support §2.11 ("no training in v1")
+### Measurements that support `PROPOSAL.md` §2 ("no training in v1")
 
 Measured on Qwen2.5-0.5B-Instruct, raw last-layer hidden states fed back as
 `inputs_embeds` with **no** link:
@@ -673,5 +682,3 @@ vector compounds to cosine **0.761 by step 3**. Latent trajectories are therefor
 bitwise reproducible across dtype, hardware or attention kernel. Pin dtype, record
 seeds, and expect run-to-run variance beyond sampling noise when quoting
 `cos(in, out)` or probe numbers.
-
-<!-- Snapshot probe: branch-diff workflow test, 2026-10-03. Harmless; safe to delete. -->

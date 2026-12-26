@@ -85,7 +85,7 @@ die()  { printf '\n\033[1mFAILED:\033[0m %s\n' "$*" >&2; exit 1; }
 say "Preflight"
 
 [[ -f "$REPO_ROOT/requirements.txt" ]] || die "no requirements.txt at $REPO_ROOT — run this from the RecursiveMAS checkout"
-[[ -f "$REPO_ROOT/modeling.py" ]]      || die "no modeling.py at $REPO_ROOT — wrong repo root"
+[[ -f "$REPO_ROOT/inference/modeling.py" ]] || die "no inference/modeling.py at $REPO_ROOT — wrong repo root"
 ok "repo root: $REPO_ROOT"
 
 if [[ ! -d "$DEEPAGENTS_PKG" ]]; then
@@ -280,6 +280,8 @@ ok "deepagents + scikit-learn installed, torch backend intact"
 say "Gate 0.1 import checks (PLAN §5.0.1)"
 
 cd "$REPO_ROOT"
+# inference/ modules import each other as top-level names, so it must be on sys.path.
+export PYTHONPATH="$REPO_ROOT/inference${PYTHONPATH:+:$PYTHONPATH}"
 "$PY" -c "import modeling; import deepagents; print('ok')" \
   || die "check 1 failed: import modeling; import deepagents"
 ok "import modeling; import deepagents"
@@ -385,7 +387,7 @@ cat <<EOF
          RecursiveMAS/Mixture-Code-Qwen2.5-Coder-3B
          RecursiveMAS/Mixture-Summarizer-Qwen3.5-2B
          RecursiveMAS/Mixture-Outerlinks
-       Use snapshot_repo per repo. Do NOT call resolve_mas_paths or
+       Use snapshot_repo (inference/hf_resolver.py) per repo. Do NOT call resolve_mas_paths or
        load_mas_system: they pull every repo in the mixture spec (~27 GB,
        including a 7B science model you do not need).
     3. Record the attn_implementation above and use the same one in both arms.

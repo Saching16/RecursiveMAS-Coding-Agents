@@ -19,7 +19,8 @@ the template emits matches exactly what `extract_tool_calls` parses.
 
 Salvaged from a scratch prototype (see PLAN.md §11). Deliberately carries
 no model-loading, realignment, or transport logic — the released
-RecursiveLink checkpoints and `inference_utils` primitives own all of that.
+RecursiveLink checkpoints and `inference/inference_utils` primitives own all
+of that.
 
 Usage sketch inside a `BaseChatModel` subclass:
 

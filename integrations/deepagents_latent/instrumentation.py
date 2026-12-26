@@ -1,6 +1,6 @@
 """Token / latency / compute accounting for the arm comparison.
 
-Serves `PROPOSAL.md` §2.9 ("report compute honestly: tokens, wall-clock and
+Serves `PROPOSAL.md` §2 ("report compute honestly: tokens, wall-clock and
 GPU seconds per successful task") and feeds the Exp 0 handoff log. Latent
 adds forward passes, and winning on quality while losing on FLOPs is still
 a result, so the accounting has to make that visible rather than reporting
