@@ -15,11 +15,7 @@ environment and §1 for the superseded local-Mac snapshot.
 
 > **Layout note (2026-12-26).** Ported from `deepagents-latent-integration` after the
 > inference code moved under `inference/`. Paths, line numbers and commands below use the
-> new layout; dated results are left as recorded and were obtained on the old one. That
-> branch's revisions of `PROPOSAL.md` and `experiments/`, including the new
-> `exp4-outer-recursive-delegation.md`, are **not** on `main` yet, so links to Exp 4 do not
-> resolve here and the Exp 0 doc still describes the topology §2 rules out. Where they
-> disagree, this file wins.
+> new layout; dated results are left as recorded and were obtained on the old one.
 
 ---
 
@@ -360,8 +356,8 @@ lower-level primitives directly:
 | `autoregressive_latent_rollout` | `inference/inference_utils/inference_mas.py:939` |
 
 Treat `run_hie_expert_latent_stage` as the **reference implementation to mirror**,
-not the function to call. `experiments/exp0-harness-spike.md` Step 5 on `main` still says to
-call it; this section wins.
+not the function to call. `experiments/exp0-harness-spike.md` Step 5 has been updated to
+match; if it drifts back, this section wins.
 
 ### What the latent bundle actually is
 

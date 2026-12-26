@@ -1,6 +1,6 @@
 # Exp 4: Outer Recursive Delegation
 
-Source: `PROPOSAL.md` section 7. Reference mechanism: `inference_utils/inference_mas_mixture.py:679-776`.
+Source: `PROPOSAL.md` section 7. Reference mechanism: `inference/inference_utils/inference_mas_mixture.py:679-776`.
 
 ## Purpose
 
@@ -31,7 +31,7 @@ For round `r` of `R`:
 
 Round count `R` is fixed and pre-registered per condition. No adaptive stopping — adaptive recursion depth is explicitly out of scope for v1 (`PROPOSAL.md` section 11).
 
-The worker-side feedback slot mirrors `build_hie_expert_prompt_with_feedback_slot` and `HIE_FEEDBACK_SLOT` (`prompts.py:17`, `:131-160`): render the prompt with a marker, split with `split_prompt_ids_by_slots`, splice the feedback bundle between prefix and suffix embeddings.
+The worker-side feedback slot mirrors `build_hie_expert_prompt_with_feedback_slot` and `HIE_FEEDBACK_SLOT` (`inference/prompts.py:17`, `:131-160`): render the prompt with a marker, split with `split_prompt_ids_by_slots`, splice the feedback bundle between prefix and suffix embeddings.
 
 ## Conditions
 
@@ -107,7 +107,7 @@ If this fails:
 Action:
 
 - Extend `latent_backend.py` with the orchestrator-side rollout + `outer_s2` mapping.
-- Add the worker-side feedback slot, mirroring `HIE_FEEDBACK_SLOT` handling in `run_hie_expert_latent_stage` (`inference_mas_mixture.py:290-333`).
+- Add the worker-side feedback slot, mirroring `HIE_FEEDBACK_SLOT` handling in `run_hie_expert_latent_stage` (`inference/inference_utils/inference_mas_mixture.py:290-333`).
 - Add the text-arm critique path with the matched token cap in `controls.py`.
 - Extend the handoff log: direction is already captured by `source_role`/`target_role` and `outer_link_key`; assert both directions appear.
 

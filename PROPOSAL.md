@@ -118,7 +118,7 @@ RQ0–RQ5 study a **one-shot** handoff: one bundle, one boundary, one injection.
 exercises RecursiveMAS's inner rollout recursion and a single outer-link mapping, but not
 the closed feedback loop (`expert → summarizer → feedback → expert`, iterated over
 `num_recursive_rounds`) that is the paper's distinguishing mechanism —
-`inference_mas_mixture.py:754-776` is the reference implementation. RQ6 / Exp 4 tests that
+`inference/inference_utils/inference_mas_mixture.py:754-776` is the reference implementation. RQ6 / Exp 4 tests that
 loop directly, staged **after** the one-shot study on purpose: if a single handoff is
 inert (RQ0 fails), an expensive recursive sweep is uninterpretable.
 
@@ -130,13 +130,13 @@ Verified against the **released inference codebase** (not the paper’s full tra
 
 | Capability | Where it lives |
 |---|---|
-| Inner RecursiveLink (`ln_res_adapter`) | `modeling.py` → `Adapter` |
-| Outer RecursiveLink (`outer_ln_res_adapter`) | `modeling.py` → `CrossModelAdapter` |
-| Latent rollout + outer mapping | `inference_utils/inference_mas.py` → `autoregressive_latent_rollout`, `run_outer_adapter` |
-| Slot injection into a receiver | `inference_mas.py` → `split_prompt_ids_by_slots`, `pad_left_embeds`, `generate(inputs_embeds=...)` |
-| Link ↔ role-pair map | `system_loader.py:78-100` → `_OUTER_LAYOUTS` |
-| Mixture code expert + summarizer + links | `load_from_repo.py` → `Mixture-Code-Qwen2.5-Coder-3B`, `Mixture-Summarizer-Qwen3.5-2B`, `Mixture-Outerlinks` |
-| Fixed recursion rounds | `run.py` / `inference_utils/*` → `num_recursive_rounds` scalar loop |
+| Inner RecursiveLink (`ln_res_adapter`) | `inference/modeling.py` → `Adapter` |
+| Outer RecursiveLink (`outer_ln_res_adapter`) | `inference/modeling.py` → `CrossModelAdapter` |
+| Latent rollout + outer mapping | `inference/inference_utils/inference_mas.py` → `autoregressive_latent_rollout`, `run_outer_adapter` |
+| Slot injection into a receiver | `inference/inference_utils/inference_mas.py` → `split_prompt_ids_by_slots`, `pad_left_embeds`, `generate(inputs_embeds=...)` |
+| Link ↔ role-pair map | `inference/system_loader.py:78-100` → `_OUTER_LAYOUTS` |
+| Mixture code expert + summarizer + links | `inference/load_from_repo.py` → `Mixture-Code-Qwen2.5-Coder-3B`, `Mixture-Summarizer-Qwen3.5-2B`, `Mixture-Outerlinks` |
+| Fixed recursion rounds | `inference/run.py` / `inference/inference_utils/*` → `num_recursive_rounds` scalar loop |
 | Smoke test notebook | `notebooks/latent_channel_smoke.ipynb` |
 
 **Shape of a handoff:** `autoregressive_latent_rollout` returns
@@ -352,7 +352,7 @@ text series at matched observability.
 
 Exp 0–3 test a one-shot handoff. Exp 4 tests the loop that gives RecursiveMAS its name:
 repeated bidirectional feedback across delegation rounds, mirroring the release's own
-round structure (`inference_mas_mixture.py:679-776`) inside the Deep Agents graph.
+round structure (`inference/inference_utils/inference_mas_mixture.py:679-776`) inside the Deep Agents graph.
 
 **Loop shape (both arms, identical):** for round *r* of *R*: worker drafts (conditioned on
 round *r−1* feedback) → orchestrator receives → if *r < R*, orchestrator produces feedback
@@ -493,16 +493,16 @@ for v1 (§11).
 
 | What | Where |
 |---|---|
-| Latent rollout, inner/outer link application, slot injection | `inference_utils/inference_mas.py:813-886`, `:1041-1158`, `:1404-1522` |
-| Reference latent stage to mirror (do **not** call per handoff) | `inference_utils/inference_mas_mixture.py:233-349` |
-| Reference **round loop + feedback edge** for Exp 4 | `inference_mas_mixture.py:679-776` (loop), `:453-580` (`run_hie_summarizer_feedback_latent_stage`), `prompts.py` → `HIE_FEEDBACK_SLOT` |
-| Link ↔ role-pair map and target-width assertion | `system_loader.py:78-100`, `:213-217` |
-| Checkpoint ids per style | `load_from_repo.py` → `STYLE_SPECS` |
+| Latent rollout, inner/outer link application, slot injection | `inference/inference_utils/inference_mas.py:906-1009`, `:1164-1281`, `:1527-1645` |
+| Reference latent stage to mirror (do **not** call per handoff) | `inference/inference_utils/inference_mas_mixture.py:233-349` |
+| Reference **round loop + feedback edge** for Exp 4 | `inference/inference_utils/inference_mas_mixture.py:679-776` (loop), `:453-580` (`run_hie_summarizer_feedback_latent_stage`), `inference/prompts.py` → `HIE_FEEDBACK_SLOT` |
+| Link ↔ role-pair map and target-width assertion | `inference/system_loader.py:78-100`, `:213-217` |
+| Checkpoint ids per style | `inference/load_from_repo.py` → `STYLE_SPECS` |
 | Deep Agents subagent return path (what can carry a tensor) | `deepagents/middleware/subagents.py:167-244`, `:474-512` |
 
 ```bash
 # Fixed-depth recursion (background — not our headline)
-grep -rn "num_recursive_rounds" --include="*.py" inference_utils/ run.py
+grep -rn "num_recursive_rounds" --include="*.py" inference/inference_utils/ inference/run.py
 
 # No adaptive halting in inference path
 grep -rn "halt\|early_exit\|adaptive_depth\|ponder" --include="*.py" .

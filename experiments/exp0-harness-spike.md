@@ -10,7 +10,7 @@ This is the implementation gate for the rest of the study. It does not answer a 
 
 ## Topology
 
-The role graph is not a free choice. Every latent edge requires an outer link trained for that ordered pair of checkpoints, and the release ships a fixed set (`system_loader.py:78-100`). There is no link between two instances of the same role, so the `plan -> implement -> review` graph in earlier drafts of this document is not runnable.
+The role graph is not a free choice. Every latent edge requires an outer link trained for that ordered pair of checkpoints, and the release ships a fixed set (`inference/system_loader.py:78-100`). There is no link between two instances of the same role, so the `plan -> implement -> review` graph in earlier drafts of this document is not runnable.
 
 Default binding (Binding A, `PLAN.md` section 2):
 
@@ -216,10 +216,10 @@ Action:
 
 - Add `LatentRecursiveBackend` under `integrations/deepagents_latent/`.
 - Build it on the primitives — `load_agent_model_and_tokenizer`, `autoregressive_latent_rollout`, `run_inner_adapter`, `run_outer_adapter`, `split_prompt_ids_by_slots`, `pad_left_embeds` — holding the models persistently.
-- Mirror `run_hie_expert_latent_stage` (`inference_mas_mixture.py:233-349`) rather than calling it. It loads a model on entry and releases it on exit, and it is batch-oriented over a question list; calling it per delegation boundary reloads a 3B model at every handoff. `PLAN.md` section 4 has the primitive map.
+- Mirror `run_hie_expert_latent_stage` (`inference/inference_utils/inference_mas_mixture.py:233-349`) rather than calling it. It loads a model on entry and releases it on exit, and it is batch-oriented over a question list; calling it per delegation boundary reloads a 3B model at every handoff. `PLAN.md` section 4 has the primitive map.
 - Emit the post-outer-link latent bundle and metadata, persisting the tensor so Exp 3a can featurize it later.
 - Transport the bundle on the subagent's returned graph state, not in the `ToolMessage`. `_return_command_with_state_update` (`subagents.py:484`) forwards any state key outside `{messages, todos, structured_response}`, while `ToolMessage` content is strings only.
-- Bridge state to the model call in a `wrap_model_call` middleware, then inject via `generate(inputs_embeds=...)` following `run_solver_latent_stage:1490-1507`.
+- Bridge state to the model call in a `wrap_model_call` middleware, then inject via `generate(inputs_embeds=...)` following `run_solver_latent_stage:1613-1630`.
 - **Load both link directions** (`outer_2s` and `outer_s2`), even though Exp 0 only exercises the forward (worker → orchestrator) direction. Exp 4 iterates the reverse edge as a feedback loop; loading and dimension-checking it now costs one smoke call and avoids rewriting the backend later.
 
 Verification:
@@ -229,7 +229,7 @@ Verification:
 - Assert the bundle shape is `[latent_steps, target_hidden]` and that `target_hidden` equals the receiver's embedding width.
 - Smoke the reverse direction once: `outer_s2` on an orchestrator-side rollout produces a finite bundle whose width equals the worker's embedding width. Not injected anywhere in Exp 0; the assertion is load + shape + finiteness.
 - Assert the `ToolMessage` in the latent arm contains the stub and not the model's natural-language result.
-- Pin the `generate(inputs_embeds=...)` return convention with an explicit assertion. The released code guesses via `sequences.size(1) > max_new_tokens` (`inference_mas.py:1511-1517`); inherit the behavior deliberately, not accidentally.
+- Pin the `generate(inputs_embeds=...)` return convention with an explicit assertion. The released code guesses via `sequences.size(1) > max_new_tokens` (`inference/inference_utils/inference_mas.py:1634-1640`); inherit the behavior deliberately, not accidentally.
 
 Success criteria:
 
