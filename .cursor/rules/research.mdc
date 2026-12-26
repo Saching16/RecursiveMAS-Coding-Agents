@@ -1,0 +1,12 @@
+---
+description: Token-efficient ML research rules for RecursiveMAS-Coding-Agents
+alwaysApply: true
+---
+
+Follow `AGENTS.md` as the single source of truth for the repo map, CLI commands, tensor/shape conventions, and hard guardrails.
+
+## Cursor-Specific Habits
+- **Explicit `@file` scoping**: Pin exact files (e.g., `@inference/modeling.py`, `@train/model.py`, `@train/outer/common.py`) instead of scanning broad folders.
+- **Plan before multi-file PyTorch edits**: Draft or update `EXPERIMENT_SPEC.md` from `@docs/EXPERIMENT_SPEC_TEMPLATE.md` (confirming function signatures and `[B, T, D]` contracts) before touching multiple modeling, training, or harness files.
+- **Silent local verification**: Run `.claude/hooks/validate_smoke.sh` after Python/PyTorch edits; only surface failures (last 35 lines) into chat.
+- **No unguarded runs**: Never invoke `train/` or `inference/run.py` without `--smoke`, `--dry-run`, `--max_steps`, or `--num_samples 1..5`.
