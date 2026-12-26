@@ -1,0 +1,6 @@
+# Optional Deep Agents harness dependencies (for RunPod / full agent runs).
+# Do NOT merge into root requirements.txt; core Track 1 modules and unittest
+# smoke tests run cleanly inside the pinned RecursiveMAS .venv without these.
+langchain-core>=0.3.0
+langgraph>=0.2.0
+deepagents>=0.7.0
