@@ -5,6 +5,7 @@ Single source of truth for Cursor and Claude Code. Keep changes minimal and toke
 ## Repo Map
 - `inference/`: RecursiveMAS inference runner (`run.py`), `Adapter`/`CrossModelAdapter` (`modeling.py`), system loader, and benchmark evaluators (`inference_utils/`).
 - `train/`: Inner-outer RecursiveLink training (`train_inner.py`, `train_outer.py`), training adapters (`model.py`), data loaders (`data.py`), and per-style outer loops (`outer/`).
+- `integrations/`: Deep Agents latent-delegation harness (`deepagents_latent/`: metrics, tool-call plumbing, golden task fixture, and Gate 0 setup).
 - `experiments/`: Locked experiment protocols (`exp0`–`exp3b`) for Deep Agents latent vs. text delegation ablations.
 - `notebooks/`: Colab latent-channel smoke test (`latent_channel_smoke.ipynb`).
 - `docs/`: Experiment specification template (`EXPERIMENT_SPEC_TEMPLATE.md`).
