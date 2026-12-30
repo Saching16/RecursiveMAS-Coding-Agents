@@ -23,7 +23,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
-from .hf_chat_model import LATENT_SLOT, SyntheticChatTokenizer, generate_from_embeds
+from .hf_chat_model import LATENT_SLOT, SyntheticChatTokenizer, generate_from_embeds, render_prompt_text
 from .instrumentation import CallRecord, RunMetrics
 
 BINDING_A_CODE_REPO = "RecursiveMAS/Mixture-Code-Qwen2.5-Coder-3B"
@@ -58,6 +58,11 @@ def resolve_torch_dtype(dtype: str | torch.dtype, device: torch.device) -> torch
             return torch.float16
         return torch.float32
     raise ValueError(f"Unsupported dtype: {dtype}")
+
+
+def resolved_checkpoint_id(repo_id: str, snapshot_dir: Path) -> str:
+    """`repo@revision` for a Hub snapshot, or the plain id for a local directory."""
+    return f"{repo_id}@{snapshot_dir.name}" if snapshot_dir.parent.name == "snapshots" else repo_id
 
 
 def compute_cos_in_out(
@@ -110,7 +115,7 @@ class RoleEndpoint:
     repo_id: str = "synthetic"
 
 
-@dataclass
+@dataclass(eq=False)
 class LatentBundle:
     """Post-outer-link latent handoff tensor plus channel-health metadata."""
 
@@ -183,8 +188,7 @@ class LatentRecursiveBackend:
         Uses `Qwen2ForCausalLM` (`hidden_size=sender_hidden`) as worker/code expert
         and `LlamaForCausalLM` (`hidden_size=receiver_hidden`) as orchestrator/receiver,
         with both forward (`outer_2s`: sender->receiver) and reverse (`outer_s2`:
-        receiver->sender) `CrossModelAdapter`s so both Gate 0.4 and the 3-role
-        Exp 0 graph (`plan -> implement -> review`) run in milliseconds.
+        receiver->sender) `CrossModelAdapter`s so Gate 0.4 and the Exp 0 graph run on CPU.
         """
         ensure_inference_on_path()
         from modeling import Adapter, CrossModelAdapter
@@ -203,7 +207,7 @@ class LatentRecursiveBackend:
             num_hidden_layers=2,
             num_attention_heads=4,
             num_key_value_heads=4,
-            max_position_embeddings=4096,
+            max_position_embeddings=32768,
             pad_token_id=tokenizer.pad_token_id,
             bos_token_id=tokenizer.bos_token_id,
             eos_token_id=tokenizer.eos_token_id,
@@ -218,7 +222,7 @@ class LatentRecursiveBackend:
             num_hidden_layers=2,
             num_attention_heads=4,
             num_key_value_heads=4,
-            max_position_embeddings=4096,
+            max_position_embeddings=32768,
             pad_token_id=tokenizer.pad_token_id,
             bos_token_id=tokenizer.bos_token_id,
             eos_token_id=tokenizer.eos_token_id,
@@ -234,7 +238,7 @@ class LatentRecursiveBackend:
         ).eval()
 
         worker_ep = RoleEndpoint(
-            role="implement",
+            role="worker",
             model=sender_model,
             tokenizer=tokenizer,
             inner_adapter=sender_inner,
@@ -257,19 +261,14 @@ class LatentRecursiveBackend:
         endpoints = {
             "sender": worker_ep,
             "receiver": orch_ep,
-            "code": worker_ep,
-            "summarizer": orch_ep,
-            "plan": orch_ep,
-            "implement": worker_ep,
-            "review": orch_ep,
+            "worker": worker_ep,
+            "orchestrator": orch_ep,
         }
         outer_adapters = {
             ("sender", "receiver"): ("outer_2s", outer_2s),
             ("receiver", "sender"): ("outer_s2", outer_s2),
-            ("code", "summarizer"): ("outer_2s", outer_2s),
-            ("summarizer", "code"): ("outer_s2", outer_s2),
-            ("implement", "review"): ("outer_2s", outer_2s),
-            ("plan", "implement"): ("outer_s2", outer_s2),
+            ("worker", "orchestrator"): ("outer_2s", outer_2s),
+            ("orchestrator", "worker"): ("outer_s2", outer_s2),
         }
         return cls(
             endpoints=endpoints,
@@ -358,39 +357,35 @@ class LatentRecursiveBackend:
         )
 
         code_ep = RoleEndpoint(
-            role="code",
+            role="worker",
             model=code_model,
             tokenizer=code_tok,
             inner_adapter=code_inner,
             hidden_size=code_hidden,
             device=dev,
             dtype=m_dtype,
-            repo_id=code_repo,
+            repo_id=resolved_checkpoint_id(code_repo, code_dir),
         )
         sum_ep = RoleEndpoint(
-            role="summarizer",
+            role="orchestrator",
             model=sum_model,
             tokenizer=sum_tok,
             inner_adapter=sum_inner,
             hidden_size=sum_hidden,
             device=dev,
             dtype=m_dtype,
-            repo_id=summarizer_repo,
+            repo_id=resolved_checkpoint_id(summarizer_repo, sum_dir),
         )
 
         endpoints = {
             "sender": code_ep,
             "receiver": sum_ep,
-            "code": code_ep,
-            "summarizer": sum_ep,
-            "plan": sum_ep,
-            "implement": code_ep,
-            "review": sum_ep,
+            "worker": code_ep,
+            "orchestrator": sum_ep,
         }
         outer_adapters: dict[tuple[str, str], tuple[str, Any]] = {
             ("sender", "receiver"): ("outer_2s", outer_2s),
-            ("code", "summarizer"): ("outer_2s", outer_2s),
-            ("implement", "review"): ("outer_2s", outer_2s),
+            ("worker", "orchestrator"): ("outer_2s", outer_2s),
         }
 
         if load_reverse and "outer_s2" in outer_paths:
@@ -407,8 +402,7 @@ class LatentRecursiveBackend:
                 dtype=o_dtype,
             )
             outer_adapters[("receiver", "sender")] = ("outer_s2", outer_s2)
-            outer_adapters[("summarizer", "code")] = ("outer_s2", outer_s2)
-            outer_adapters[("plan", "implement")] = ("outer_s2", outer_s2)
+            outer_adapters[("orchestrator", "worker")] = ("outer_s2", outer_s2)
 
         return cls(
             endpoints=endpoints,
@@ -417,29 +411,12 @@ class LatentRecursiveBackend:
             seed=seed,
         )
 
-    def _encode_prompt(self, ep: RoleEndpoint, prompt: str) -> list[int]:
-        apply_fn = getattr(ep.tokenizer, "apply_chat_template", None)
-        if callable(apply_fn) and getattr(ep.tokenizer, "chat_template", None):
-            try:
-                rendered = apply_fn(
-                    [{"role": "user", "content": prompt}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
-            except TypeError:
-                rendered = prompt
-        else:
-            rendered = prompt
-        encoded = ep.tokenizer(rendered, add_special_tokens=False)
-        ids = encoded["input_ids"]
-        if torch.is_tensor(ids):
-            ids = ids.squeeze(0).tolist()
-        elif ids and isinstance(ids[0], list):
-            ids = ids[0]
-        out = [int(x) for x in ids]
-        if not out:
-            out = [getattr(ep.tokenizer, "bos_token_id", 1) or 1]
-        return out
+    def _render(self, ep: RoleEndpoint, prompt: str) -> str:
+        return render_prompt_text(ep.tokenizer, [{"role": "user", "content": prompt}])
+
+    def _encode(self, ep: RoleEndpoint, rendered: str) -> list[int]:
+        ids = ep.tokenizer(rendered, add_special_tokens=False)["input_ids"] if rendered else []
+        return [int(x) for x in ids]
 
     @torch.no_grad()
     def produce_handoff(
@@ -451,8 +428,12 @@ class LatentRecursiveBackend:
         latent_steps: int | None = None,
         round_index: int = 0,
         metrics: RunMetrics | None = None,
+        rendered: bool = False,
     ) -> LatentBundle:
-        """Run sender autoregressive latent rollout + inner + outer adapters."""
+        """Run sender autoregressive latent rollout + inner + outer adapters.
+
+        `prompt` is wrapped as one user turn unless `rendered` says it is already chat-templated.
+        """
         ensure_inference_on_path()
         from inference_utils import inference_mas as mas
 
@@ -474,7 +455,7 @@ class LatentRecursiveBackend:
         if start_evt is not None:
             start_evt.record()
 
-        prompt_ids = self._encode_prompt(sender, prompt)
+        prompt_ids = self._encode(sender, prompt if rendered else self._render(sender, prompt))
         input_ids = torch.tensor([prompt_ids], dtype=torch.long, device=sender.device)
         attention_mask = torch.ones_like(input_ids, dtype=torch.long)
         embed_layer = sender.model.get_input_embeddings()
@@ -564,22 +545,13 @@ class LatentRecursiveBackend:
         embed_dtype = embed_layer.weight.dtype
         hidden_size = receiver.hidden_size
 
-        if slot_marker and slot_marker in prompt:
-            prefix_text, suffix_text = prompt.split(slot_marker, 1)
-        else:
-            prefix_text, suffix_text = prompt, ""
-
-        prefix_ids = self._encode_prompt(receiver, prefix_text) if prefix_text else []
-        suffix_ids = (
-            receiver.tokenizer(suffix_text, add_special_tokens=False)["input_ids"]
-            if suffix_text
-            else []
-        )
-        if torch.is_tensor(suffix_ids):
-            suffix_ids = suffix_ids.squeeze(0).tolist()
-        elif suffix_ids and isinstance(suffix_ids[0], list):
-            suffix_ids = suffix_ids[0]
-        suffix_ids = [int(x) for x in suffix_ids]
+        # Split after templating, so the latent rows stay inside the user turn.
+        rendered = self._render(receiver, prompt)
+        prefix_text, marker, suffix_text = rendered.partition(slot_marker)
+        if bundle is not None and not marker:
+            raise ValueError(f"receiver prompt has no {slot_marker!r} slot")
+        prefix_ids = self._encode(receiver, prefix_text)
+        suffix_ids = self._encode(receiver, suffix_text)
 
         parts: list[torch.Tensor] = []
         if prefix_ids:
@@ -602,14 +574,6 @@ class LatentRecursiveBackend:
         if suffix_ids:
             s_ids = torch.tensor([suffix_ids], dtype=torch.long, device=receiver.device)
             parts.append(embed_layer(s_ids).to(embed_dtype))
-
-        if not parts:
-            fallback_id = getattr(receiver.tokenizer, "bos_token_id", 1) or 1
-            parts.append(
-                embed_layer(torch.tensor([[fallback_id]], dtype=torch.long, device=receiver.device)).to(
-                    embed_dtype
-                )
-            )
 
         inputs_embeds = torch.cat(parts, dim=1)
         attention_mask = torch.ones(inputs_embeds.shape[:2], dtype=torch.long, device=receiver.device)

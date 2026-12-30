@@ -1,4 +1,4 @@
-"""Unit tests covering PLAN.md §11 transformers 5.x traps, `hf_chat_model.py`, and `latent_middleware.py`.
+"""Unit tests covering PLAN.md §11 transformers 5.x traps and `hf_chat_model.py`.
 
 Run with: .venv/bin/python -m unittest discover -s integrations/deepagents_latent/tests -p 'test_*.py' -v
 """
@@ -8,6 +8,7 @@ from __future__ import annotations
 import pathlib
 import sys
 import unittest
+from unittest import mock
 
 _INTEGRATIONS_DIR = str(pathlib.Path(__file__).resolve().parents[2])
 if _INTEGRATIONS_DIR not in sys.path:
@@ -16,6 +17,7 @@ if _INTEGRATIONS_DIR not in sys.path:
 import torch
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
+from deepagents_latent import hf_chat_model
 from deepagents_latent.hf_chat_model import (
     LATENT_SLOT,
     LocalHFChatModel,
@@ -23,17 +25,9 @@ from deepagents_latent.hf_chat_model import (
     SyntheticChatTokenizer,
     cache_seq_len,
     crop_cache,
-    generate_bound,
     generate_with_cache,
 )
 from deepagents_latent.instrumentation import RunMetrics
-from deepagents_latent.latent_backend import LatentBundle
-from deepagents_latent.latent_middleware import (
-    DelegationState,
-    LatentDelegationMiddleware,
-    ModelCallRequest,
-    OmitFromOutput,
-)
 
 
 def _tiny_qwen2(seed: int = 42, hidden_size: int = 32) -> Qwen2ForCausalLM:
@@ -93,11 +87,18 @@ class PlanSection11TrapTests(unittest.TestCase):
         chat = LocalHFChatModel(model=stub_model, tokenizer=self.tokenizer, max_new_tokens=128)
         bound = chat.bind_tools([read_file])
 
-        res = generate_bound(bound, [SimpleMessage(type="human", content="Inspect srcpkg/stats.py")])
-        msg = res.generations[0].message
+        prompts: list[str] = []
 
-        self.assertIn("<tools>", res.llm_output["rendered_prompt"])
-        self.assertIn('"read_file"', res.llm_output["rendered_prompt"])
+        def record(*args, **kwargs):
+            prompts.append(render(*args, **kwargs))
+            return prompts[-1]
+
+        render = hf_chat_model.render_prompt_text
+        with mock.patch.object(hf_chat_model, "render_prompt_text", record):
+            msg = bound.invoke([{"role": "user", "content": "Inspect srcpkg/stats.py"}])
+
+        self.assertIn("<tools>", prompts[0])
+        self.assertIn('"read_file"', prompts[0])
         self.assertEqual(msg.content, "Checking stats module first.")
         self.assertEqual(len(msg.tool_calls), 1)
         self.assertEqual(msg.tool_calls[0]["name"], "read_file")
@@ -178,70 +179,30 @@ class PlanSection11TrapTests(unittest.TestCase):
             max_new_tokens=4,
             metrics=metrics,
         )
-        bundle = torch.randn(3, 32, dtype=torch.float32)
-        res = chat.generate_with_latent(
-            [SimpleMessage(type="human", content=f"Context: {LATENT_SLOT} Answer:")],
-            latent_bundle=bundle,
+        prompt = [SimpleMessage(content=f"First: {LATENT_SLOT} Second: {LATENT_SLOT} Answer:")]
+        first, second = torch.randn(3, 32), torch.randn(2, 32)
+        res = chat.generate_with_latent(prompt, latent_bundles=[first, second])
+        self.assertEqual(res.llm_output["latent_steps"], 5)
+        self.assertEqual(res.generations[0].message.response_metadata["latent_rows_injected"], 5)
+        self.assertEqual([c.kind for c in metrics.calls], ["prime"])
+
+        embeds, mask, text_tokens = chat._build_inputs_embeds_with_latents(
+            f"ab{LATENT_SLOT}c{LATENT_SLOT}", [first, second]
         )
-        self.assertTrue(res.llm_output["used_latent_injection"])
-        self.assertEqual(res.llm_output["latent_steps"], 3)
-        self.assertEqual(len(metrics.calls), 1)
-        self.assertEqual(metrics.calls[0].kind, "prime")
+        self.assertEqual((tuple(embeds.shape), tuple(mask.shape), text_tokens), ((1, 8, 32), (1, 8), 3))
+        self.assertTrue(torch.equal(embeds[0, 2:5], first))
+        self.assertTrue(torch.equal(embeds[0, 6:8], second))
 
-        # Reject NaN/Inf latent bundle.
-        bad_bundle = torch.full((3, 32), float("nan"))
-        with self.assertRaises(ValueError):
-            chat.generate_with_latent(
-                [SimpleMessage(type="human", content="Hi")],
-                latent_bundle=bad_bundle,
-            )
+        for bad in (torch.full((3, 32), float("nan")), torch.zeros(3, 48)):
+            with self.assertRaisesRegex(ValueError, "latent bundle"):
+                chat.generate_with_latent(prompt, latent_bundles=[first, bad])
+        with self.assertRaisesRegex(ValueError, "2 latent slots but 1 bundles"):
+            chat.generate_with_latent(prompt, latent_bundles=[first])
 
-        # Reject mismatched hidden dimension.
-        wrong_dim = torch.zeros((3, 48), dtype=torch.float32)
-        with self.assertRaises(ValueError):
-            chat.generate_with_latent(
-                [SimpleMessage(type="human", content="Hi")],
-                latent_bundle=wrong_dim,
-            )
-
-    def test_middleware_preserves_input_latent_bundle_and_omits_from_output(self) -> None:
-        self.assertIsNotNone(OmitFromOutput)
-        bundle = LatentBundle(
-            tensor=torch.randn(4, 32),
-            source_role="plan",
-            target_role="implement",
-            edge_key="outer_s2",
-            latent_shape=[4, 32],
-            latent_norm=5.0,
-            cos_in_out=0.25,
-            cos_in_out_mode="direct",
-            dtype="float32",
-            device="cpu",
-            all_finite=True,
-            prompt_tokens=10,
-            latent_steps=4,
-            wall_clock_seconds=0.01,
-        )
-        state = DelegationState(run_id="r1", task_id="t1", condition="latent_da")
-        state.apply_input({"pending_latent_bundle": bundle})
-        self.assertIs(state.pending_latent_bundle, bundle)
-        # Public output omits raw tensor payload (`OmitFromOutput` semantics).
-        public_out = state.to_public_output()
-        self.assertNotIn("pending_latent_bundle", public_out)
-
-        mw = LatentDelegationMiddleware(condition="latent_da")
-        seen_kwargs: dict = {}
-
-        def fake_handler(req: ModelCallRequest):
-            seen_kwargs.update(req.kwargs)
-            return "ok"
-
-        req = ModelCallRequest(messages=[], state=state)
-        result = mw.wrap_model_call(req, fake_handler)
-        self.assertEqual(result, "ok")
-        self.assertIn("latent_bundle", seen_kwargs)
-        self.assertTrue(torch.equal(seen_kwargs["latent_bundle"], bundle.tensor))
-        self.assertIsNone(state.pending_latent_bundle)
+    def test_prompt_longer_than_the_context_is_rejected(self) -> None:
+        chat = LocalHFChatModel(model=self.model, tokenizer=self.tokenizer, max_new_tokens=4)
+        with self.assertRaisesRegex(ValueError, "exceeds context 512"):
+            chat.generate_with_latent([SimpleMessage(content="x" * 600)])
 
 
 if __name__ == "__main__":
