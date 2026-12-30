@@ -6,7 +6,7 @@ Single source of truth for Cursor and Claude Code. Keep changes minimal and toke
 - `inference/`: RecursiveMAS inference runner (`run.py`), `Adapter`/`CrossModelAdapter` (`modeling.py`), system loader, and benchmark evaluators (`inference_utils/`).
 - `train/`: Inner-outer RecursiveLink training (`train_inner.py`, `train_outer.py`), training adapters (`model.py`), data loaders (`data.py`), and per-style outer loops (`outer/`).
 - `integrations/`: Deep Agents latent-delegation package (`deepagents_latent/`): Gate 0 setup, metrics, tool-call parsing, and golden task fixture; plan and gate status in `PLAN.md`.
-- `experiments/`: Locked experiment protocols (`exp0`–`exp3b`) for Deep Agents latent vs. text delegation ablations.
+- `experiments/`: Locked experiment protocols (`exp0`–`exp4`) for Deep Agents latent vs. text delegation ablations.
 - `notebooks/`: Colab latent-channel smoke test (`latent_channel_smoke.ipynb`).
 - `docs/`: Experiment specification template (`EXPERIMENT_SPEC_TEMPLATE.md`).
 - `assets/`: Paper and README figures.
