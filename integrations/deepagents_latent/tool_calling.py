@@ -19,8 +19,7 @@ the template emits matches exactly what `extract_tool_calls` parses.
 
 Salvaged from a scratch prototype (see PLAN.md §11). Deliberately carries
 no model-loading, realignment, or transport logic — the released
-RecursiveLink checkpoints and `inference/inference_utils` primitives own all
-of that.
+RecursiveLink checkpoints and `inference/inference_utils` primitives own all of that.
 
 Usage sketch inside a `BaseChatModel` subclass:
 
@@ -42,17 +41,127 @@ Usage sketch inside a `BaseChatModel` subclass:
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
+import types
 import uuid
-from collections.abc import Callable, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Union, get_args, get_origin, get_type_hints
 
-from langchain_core.messages import BaseMessage
-from langchain_core.tools import BaseTool
-from langchain_core.utils.function_calling import convert_to_openai_tool
+if TYPE_CHECKING:
+    from langchain_core.messages import BaseMessage
+    from langchain_core.tools import BaseTool
+
+try:
+    from langchain_core.utils.function_calling import (
+        convert_to_openai_tool as _lc_convert_to_openai_tool,
+    )
+except ImportError:
+    _lc_convert_to_openai_tool = None
 
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+
+
+def _annotation_to_json_schema(annotation: Any) -> dict[str, Any]:
+    """Minimal Python type annotation -> JSON Schema mapping for stdlib fallback."""
+    if annotation is inspect.Parameter.empty or annotation is Any:
+        return {}
+    origin = get_origin(annotation)
+    if origin in (Union, types.UnionType):
+        non_none = [a for a in get_args(annotation) if a is not type(None)]
+        if len(non_none) == 1:
+            return _annotation_to_json_schema(non_none[0])
+        return {}
+    if annotation is bool:
+        return {"type": "boolean"}
+    if annotation is int:
+        return {"type": "integer"}
+    if annotation is float:
+        return {"type": "number"}
+    if annotation is str:
+        return {"type": "string"}
+    if origin in (list, tuple, set, Sequence) or annotation in (list, tuple, set):
+        return {"type": "array"}
+    if origin in (dict, Mapping) or annotation is dict:
+        return {"type": "object"}
+    return {}
+
+
+def _parse_docstring(doc: str) -> tuple[str, dict[str, str]]:
+    """Extract summary description and Google-style Args descriptions."""
+    if not doc:
+        return "", {}
+    lines = doc.splitlines()
+    desc_lines: list[str] = []
+    param_docs: dict[str, str] = {}
+    in_desc = True
+    in_args = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped in ("Args:", "Arguments:", "Parameters:"):
+            in_desc = False
+            in_args = True
+            continue
+        if in_args:
+            if not stripped:
+                continue
+            if not line.startswith((" ", "\t")):
+                in_args = False
+                continue
+            name, sep, detail = stripped.partition(":")
+            if sep and name.isidentifier():
+                param_docs[name] = detail.strip()
+        elif in_desc:
+            if not stripped and desc_lines:
+                in_desc = False
+            elif stripped:
+                desc_lines.append(stripped)
+    return " ".join(desc_lines), param_docs
+
+
+def _fallback_convert_to_openai_tool(tool: Any) -> dict[str, Any]:
+    """Stdlib fallback when `langchain_core` is not installed in the active venv."""
+    if isinstance(tool, dict):
+        if tool.get("type") == "function" and isinstance(tool.get("function"), dict) and "name" in tool["function"]:
+            return tool
+        if "name" in tool and "parameters" in tool:
+            return {"type": "function", "function": tool}
+        raise ValueError("dict is not a valid OpenAI tool schema")
+    if not callable(tool) or isinstance(tool, type):
+        raise TypeError(f"Unsupported tool specification: {type(tool).__name__}")
+
+    sig = inspect.signature(tool)
+    try:
+        hints = get_type_hints(tool)
+    except Exception:  # noqa: BLE001
+        hints = getattr(tool, "__annotations__", {})
+
+    description, param_docs = _parse_docstring(inspect.getdoc(tool) or "")
+    properties: dict[str, dict[str, Any]] = {}
+    required: list[str] = []
+    for name, param in sig.parameters.items():
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        prop = _annotation_to_json_schema(hints.get(name, param.annotation))
+        if name in param_docs:
+            prop["description"] = param_docs[name]
+        properties[name] = prop
+        if param.default is inspect.Parameter.empty:
+            required.append(name)
+
+    return {
+        "type": "function",
+        "function": {
+            "name": getattr(tool, "__name__", type(tool).__name__),
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "properties": properties,
+                "required": required,
+            },
+        },
+    }
 
 
 def lc_messages_to_hf(messages: list[BaseMessage]) -> list[dict[str, str]]:
@@ -71,10 +180,11 @@ def format_tools(
     """
     if not tools:
         return None
+    converter = _lc_convert_to_openai_tool or _fallback_convert_to_openai_tool
     formatted: list[dict[str, Any]] = []
     for tool in tools:
         try:
-            formatted.append(convert_to_openai_tool(tool))
+            formatted.append(converter(tool))
         except Exception:  # noqa: BLE001 - conversion failure modes vary by tool shape
             continue
     return formatted or None
