@@ -280,13 +280,15 @@ ok "deepagents + scikit-learn installed, torch backend intact"
 say "Gate 0.1 import checks (PLAN §5.0.1)"
 
 cd "$REPO_ROOT"
-PYTHONPATH="$REPO_ROOT/inference${PYTHONPATH:+:$PYTHONPATH}" "$PY" -c "import modeling; import deepagents; print('ok')" \
-  || die "check 1 failed: import modeling; import deepagents (PYTHONPATH=inference)"
-ok "import modeling; import deepagents (PYTHONPATH=inference)"
+# inference/ modules import each other as top-level names, so it must be on sys.path.
+export PYTHONPATH="$REPO_ROOT/inference${PYTHONPATH:+:$PYTHONPATH}"
+"$PY" -c "import modeling; import deepagents; print('ok')" \
+  || die "check 1 failed: import modeling; import deepagents"
+ok "import modeling; import deepagents"
 
-PYTHONPATH="$REPO_ROOT/inference${PYTHONPATH:+:$PYTHONPATH}" "$PY" -c "from inference_utils.inference_mas import autoregressive_latent_rollout, run_outer_adapter; print('ok')" \
-  || die "check 2 failed: inference_utils.inference_mas imports (PYTHONPATH=inference)"
-ok "autoregressive_latent_rollout, run_outer_adapter (PYTHONPATH=inference)"
+"$PY" -c "from inference_utils.inference_mas import autoregressive_latent_rollout, run_outer_adapter; print('ok')" \
+  || die "check 2 failed: inference_utils.inference_mas imports"
+ok "autoregressive_latent_rollout, run_outer_adapter"
 
 # ----------------------------------------------------- device + attention
 say "Device and attention probes"
@@ -385,7 +387,7 @@ cat <<EOF
          RecursiveMAS/Mixture-Code-Qwen2.5-Coder-3B
          RecursiveMAS/Mixture-Summarizer-Qwen3.5-2B
          RecursiveMAS/Mixture-Outerlinks
-       Use snapshot_repo per repo. Do NOT call resolve_mas_paths or
+       Use snapshot_repo (inference/hf_resolver.py) per repo. Do NOT call resolve_mas_paths or
        load_mas_system: they pull every repo in the mixture spec (~27 GB,
        including a 7B science model you do not need).
     3. Record the attn_implementation above and use the same one in both arms.

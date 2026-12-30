@@ -7,13 +7,7 @@ Run with: python3 -m unittest discover -s integrations -v
 
 from __future__ import annotations
 
-import pathlib
-import sys
 import unittest
-
-_INTEGRATIONS_DIR = str(pathlib.Path(__file__).resolve().parents[2])
-if _INTEGRATIONS_DIR not in sys.path:
-    sys.path.insert(0, _INTEGRATIONS_DIR)
 
 from deepagents_latent.instrumentation import CallRecord, RunMetrics, format_comparison, summarize
 

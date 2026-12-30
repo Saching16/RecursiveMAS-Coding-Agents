@@ -37,8 +37,8 @@ run_step() {
   fi
 }
 
-# 1. Fast bytecode/syntax check on all inference, training & integration modules.
-run_step "compileall" "$PYTHON" -m compileall -q inference train integrations/deepagents_latent
+# 1. Fast bytecode/syntax check on all inference & training modules.
+run_step "compileall" "$PYTHON" -m compileall -q inference train
 
 # 2. Optional fast lint/typecheck if installed in this environment.
 if command -v ruff >/dev/null 2>&1; then
@@ -84,13 +84,10 @@ y_tr.sum().backward()
 assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in tr_out.parameters())
 PY
 
-# 4. Deep Agents integration unit tests and golden-fixture verifier.
-if [[ -d integrations/deepagents_latent/tests ]]; then
-  run_step "deepagents_unit_tests" "$PYTHON" -m unittest discover -s integrations/deepagents_latent/tests -p 'test_*.py'
-fi
-if [[ -f integrations/deepagents_latent/tasks/golden/verify_fixture.py ]]; then
-  run_step "golden_fixture" "$PYTHON" integrations/deepagents_latent/tasks/golden/verify_fixture.py
-fi
+# 4. Deep Agents integration: unit tests, then the golden-fixture oracle checks.
+run_step "integration unit tests (deps: integrations/deepagents_latent/requirements-test.txt)" \
+  "$PYTHON" -m unittest discover -s integrations
+run_step "golden fixture" "$PYTHON" integrations/deepagents_latent/tasks/golden/verify_fixture.py
 
 # 5. Optional unit tests if a tests/ directory exists and pytest is installed.
 if [[ -d tests ]] && command -v pytest >/dev/null 2>&1; then

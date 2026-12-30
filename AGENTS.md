@@ -5,17 +5,17 @@ Single source of truth for Cursor and Claude Code. Keep changes minimal and toke
 ## Repo Map
 - `inference/`: RecursiveMAS inference runner (`run.py`), `Adapter`/`CrossModelAdapter` (`modeling.py`), system loader, and benchmark evaluators (`inference_utils/`).
 - `train/`: Inner-outer RecursiveLink training (`train_inner.py`, `train_outer.py`), training adapters (`model.py`), data loaders (`data.py`), and per-style outer loops (`outer/`).
-- `integrations/`: Deep Agents latent-delegation harness (`deepagents_latent/`: metrics, tool-call plumbing, golden task fixture, and Gate 0 setup).
-- `experiments/`: Locked experiment protocols (`exp0`–`exp3b`) for Deep Agents latent vs. text delegation ablations.
+- `integrations/`: Deep Agents latent-delegation package (`deepagents_latent/`): Gate 0 setup, metrics, tool-call parsing, and golden task fixture; plan and gate status in `PLAN.md`.
+- `experiments/`: Locked experiment protocols (`exp0`–`exp4`) for Deep Agents latent vs. text delegation ablations.
 - `notebooks/`: Colab latent-channel smoke test (`latent_channel_smoke.ipynb`).
 - `docs/`: Experiment specification template (`EXPERIMENT_SPEC_TEMPLATE.md`).
 - `assets/`: Paper and README figures.
 
 ## CLI Commands
-- **Install**: `python3.12 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt` (or `uv pip install -r requirements.txt`)
+- **Install**: `python3.12 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt -r integrations/deepagents_latent/requirements-test.txt` (or `uv pip install` with the same `-r` files)
 - **Lint / syntax**: `.venv/bin/python -m compileall -q inference train` (run `ruff check inference train` if installed)
 - **Typecheck**: `mypy --ignore-missing-imports inference train` (optional; not in `requirements.txt`)
-- **Unit / shape tests**: `.claude/hooks/validate_smoke.sh` (compiles `inference/` + `train/` and runs `<3s` CPU shape/dtype/grad checks on `Adapter` & `CrossModelAdapter`)
+- **Unit / shape tests**: `.claude/hooks/validate_smoke.sh` (compiles `inference/` + `train/` and runs `<3s` CPU shape/dtype/grad checks on `Adapter` & `CrossModelAdapter`, plus the `integrations/` unit tests and golden-fixture checks)
 - **1-sample inference smoke**:
   `TOKENIZERS_PARALLELISM=false .venv/bin/python inference/run.py --style sequential_light --dataset medqa --device mps --num_samples 1 --batch_size 1 --num_recursive_rounds 1`
 - **1-step inner train smoke**:

@@ -13,6 +13,10 @@
 on `deepagents-latent-integration`. Gate 0.1 GREEN; see §1.2 for the live
 environment and §1 for the superseded local-Mac snapshot.
 
+> **Layout note (2026-12-26).** Ported from `deepagents-latent-integration` after the
+> inference code moved under `inference/`. Paths, line numbers and commands below use the
+> new layout; dated results are left as recorded and were obtained on the old one.
+
 ---
 
 ## 1. Verified environment snapshot
@@ -180,8 +184,7 @@ differences:
 
 ### Import checks
 
-**On the RunPod box (§1.2): both PASS as of 2026-09-23** (after the repo reorg
-moving inference modules under `inference/`, run with `PYTHONPATH=inference`):
+**On the RunPod box (§1.2): both PASS as of 2026-09-23.**
 
 ```text
 import modeling; import deepagents                                      → ok
@@ -242,7 +245,7 @@ if the link's output width does not equal the target model's embedding width
 | `sequential_*` | `outer_23` | Critic → Solver | task-scoped; `code` variant exists |
 | `sequential_*` | `outer_31` | Solver → Planner | task-scoped; `code` variant exists |
 
-`inference/hf_resolver.py`'s `infer_adapter_task_for_dataset` maps `mbppplus` → `"code"`, so the
+`hf_resolver.infer_adapter_task_for_dataset` maps `mbppplus` → `"code"`, so the
 sequential links do have code-trained variants; the mixture links are task-agnostic.
 
 **There is no code-expert → code-expert link.** A `plan → implement → review` graph
@@ -346,11 +349,11 @@ lower-level primitives directly:
 
 | Primitive | Location |
 |---|---|
-| `load_agent_model_and_tokenizer` | `inference/inference_utils/inference_mas.py:641` |
-| `release_resources` | `inference/inference_utils/inference_mas.py:665` |
-| `run_inner_adapter` | `inference/inference_utils/inference_mas.py:813` |
-| `run_outer_adapter` | `inference/inference_utils/inference_mas.py:829` |
-| `autoregressive_latent_rollout` | `inference/inference_utils/inference_mas.py:846` |
+| `load_agent_model_and_tokenizer` | `inference/inference_utils/inference_mas.py:734` |
+| `release_resources` | `inference/inference_utils/inference_mas.py:758` |
+| `run_inner_adapter` | `inference/inference_utils/inference_mas.py:906` |
+| `run_outer_adapter` | `inference/inference_utils/inference_mas.py:922` |
+| `autoregressive_latent_rollout` | `inference/inference_utils/inference_mas.py:939` |
 
 Treat `run_hie_expert_latent_stage` as the **reference implementation to mirror**,
 not the function to call. `experiments/exp0-harness-spike.md` Step 5 has been updated to
@@ -358,7 +361,7 @@ match; if it drifts back, this section wins.
 
 ### What the latent bundle actually is
 
-`autoregressive_latent_rollout` (`inference_mas.py:846-886`) returns
+`autoregressive_latent_rollout` (`inference_mas.py:939-1009`) returns
 `[batch, latent_steps, source_hidden]` — one hidden vector per rollout step. After
 `run_inner_adapter` and `run_outer_adapter` the per-sample bundle is
 `[latent_steps, target_hidden]`, i.e. **`latent_steps` synthetic embedding rows**.
@@ -374,7 +377,7 @@ Two consequences worth carrying into the experiment design:
 
 ### How the receiver consumes it
 
-`run_refiner_latent_stage:1140-1141` and `run_solver_latent_stage:1490-1507` show the
+`run_refiner_latent_stage:1263-1264` and `run_solver_latent_stage:1613-1630` show the
 whole injection pattern: render the prompt with a slot marker, split it with
 `split_prompt_ids_by_slots`, embed prefix and suffix, `torch.cat([prefix, latent, suffix])`,
 then `model.generate(inputs_embeds=..., attention_mask=...)`. `hf_chat_model.py` should
@@ -386,10 +389,10 @@ Rough edges to expect:
   `feedback_latents` bundle. If the orchestrator ever fans out to two subagents, the
   aggregation rule (concatenate along the sequence axis? drop all but the last?) is
   undefined by the release and must be a recorded design choice.
-- **`generate(inputs_embeds=...)` return format.** `inference_mas.py:1511-1517` uses
+- **`generate(inputs_embeds=...)` return format.** `inference_mas.py:1634-1640` uses
   `sequences.size(1) > max_new_tokens` to guess whether the prompt was echoed back.
   That heuristic is fragile; assert on it in Gate 1 rather than inheriting it silently.
-- **`release_resources` only empties the CUDA cache** (`inference_mas.py:665-671`).
+- **`release_resources` only empties the CUDA cache** (`inference_mas.py:758-764`).
   On MPS nothing is freed, which matters if the sidecar reloads models.
 
 ---
@@ -415,8 +418,9 @@ edit `requirements.txt` to match a broken local state.
 **Done when:**
 
 ```bash
-PYTHONPATH=inference python -c "import modeling; import deepagents; print('ok')"
-PYTHONPATH=inference python -c "from inference_utils.inference_mas import autoregressive_latent_rollout, run_outer_adapter; print('ok')"
+export PYTHONPATH="$PWD/inference"
+python -c "import modeling; import deepagents; print('ok')"
+python -c "from inference_utils.inference_mas import autoregressive_latent_rollout, run_outer_adapter; print('ok')"
 ```
 
 both print `ok`, and the exact versions are written into a run note. Add `scikit-learn`
@@ -640,13 +644,13 @@ Two salvaged modules are already in `integrations/deepagents_latent/`:
 
 ### Traps that do *not* apply to this repo
 
-Checked and clear, so don't spend Gate 0.1 time on them: `inference/inference_utils/` and
-`inference/modeling.py` use neither legacy tuple-cache indexing (`past[0][0]`) nor explicit
+Checked and clear, so don't spend Gate 0.1 time on them:
+`inference/inference_utils/` and `inference/modeling.py` use neither legacy tuple-cache indexing (`past[0][0]`) nor explicit
 `cache_position`, so the two transformers-5.x cache traps above are confined to new
 code. `requirements.txt` pins `transformers==5.3.0`; 5.17.0 also works for the
 non-RecursiveMAS pieces.
 
-### Measurements that support §2.11 ("no training in v1")
+### Measurements that support `PROPOSAL.md` §2 ("no training in v1")
 
 Measured on Qwen2.5-0.5B-Instruct, raw last-layer hidden states fed back as
 `inputs_embeds` with **no** link:
