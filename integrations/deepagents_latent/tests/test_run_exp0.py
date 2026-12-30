@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _INTEGRATIONS_DIR = str(pathlib.Path(__file__).resolve().parents[2])
 if _INTEGRATIONS_DIR not in sys.path:
@@ -153,6 +154,26 @@ class Exp0HarnessTests(unittest.TestCase):
 
         after_fixture = _snapshot_tree(run_exp0.GOLDEN_REPO_DIR)
         self.assertEqual(before_fixture, after_fixture, "golden fixture must never be mutated")
+
+    def test_every_role_prompt_lists_the_tools_in_both_arms(self) -> None:
+        for condition in ("text_da", "latent_da"):
+            prompts: list[str] = []
+
+            def record(*args, **kwargs):
+                result = original(*args, **kwargs)
+                prompts.append(result.llm_output["rendered_prompt"])
+                return result
+
+            original = run_exp0.generate_bound
+            with self.subTest(condition=condition), tempfile.TemporaryDirectory() as tmp:
+                with mock.patch.object(run_exp0, "generate_bound", record):
+                    run_exp0.run_exp0(
+                        condition, smoke=True, output_dir=pathlib.Path(tmp), latent_steps=2, max_new_tokens=2
+                    )
+                self.assertEqual(len(prompts), len(run_exp0.ROLES))
+                for prompt in prompts:
+                    for tool in run_exp0.TOOL_NAMES:
+                        self.assertIn(f'"name": "{tool}"', prompt)
 
     def test_sandboxed_env_strips_secrets_and_runs_golden_tests(self) -> None:
         os.environ["RMAS_FAKE_API_SECRET_TOKEN"] = "super-secret-value"

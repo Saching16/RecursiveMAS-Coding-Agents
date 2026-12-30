@@ -742,3 +742,15 @@ else:
         def invoke(self, messages: Sequence[Any], **kwargs: Any) -> SimpleAIMessage:
             result = self._generate(messages, **kwargs)
             return result.generations[0].message
+
+
+def generate_bound(chat_model: Any, messages: Sequence[Any], **kwargs: Any) -> Any:
+    """Call `_generate` on a `bind_tools(...)` result without losing the bound tools.
+
+    LangChain's `RunnableBinding` proxies `_generate` straight to the wrapped model and
+    drops its bound kwargs, so calling it directly renders a prompt with no tool schemas.
+    """
+    bound = getattr(chat_model, "bound", None)
+    if bound is None:
+        return chat_model._generate(messages, **kwargs)
+    return bound._generate(messages, **{**chat_model.kwargs, **kwargs})

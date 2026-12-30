@@ -41,7 +41,7 @@ os.environ.setdefault("MAS_FORCE_DISABLE_TORCHVISION", "1")
 
 import torch
 
-from deepagents_latent.hf_chat_model import LATENT_SLOT, LocalHFChatModel, SimpleMessage
+from deepagents_latent.hf_chat_model import LATENT_SLOT, LocalHFChatModel, SimpleMessage, generate_bound
 from deepagents_latent.instrumentation import RunMetrics
 from deepagents_latent.latent_backend import LatentRecursiveBackend
 from deepagents_latent.latent_middleware import (
@@ -428,7 +428,7 @@ def run_exp0(
                 content=f"Task:\n{task_prompt}\n\nRepository files:\n{file_listing}",
             ),
         ]
-        plan_res = role_models["plan"]._generate(plan_messages)
+        plan_res = generate_bound(role_models["plan"], plan_messages)
         plan_msg = plan_res.generations[0].message
         plan_text = plan_msg.content.strip() or plan_res.llm_output.get("raw_text", "").strip()
         if not plan_text:
@@ -478,7 +478,7 @@ def run_exp0(
         impl_req = ModelCallRequest(messages=impl_messages, state=state)
         impl_res = middleware.wrap_model_call(
             impl_req,
-            lambda req: role_models["implement"]._generate(req.messages, **req.kwargs),
+            lambda req: generate_bound(role_models["implement"], req.messages, **req.kwargs),
         )
         impl_msg = impl_res.generations[0].message
         tool_traces = _execute_tool_calls(getattr(impl_msg, "tool_calls", []), tool_map)
@@ -532,7 +532,7 @@ def run_exp0(
         review_req = ModelCallRequest(messages=review_messages, state=state)
         review_res = middleware.wrap_model_call(
             review_req,
-            lambda req: role_models["review"]._generate(req.messages, **req.kwargs),
+            lambda req: generate_bound(role_models["review"], req.messages, **req.kwargs),
         )
         review_msg = review_res.generations[0].message
         review_text = review_msg.content.strip() or review_res.llm_output.get("raw_text", "").strip()

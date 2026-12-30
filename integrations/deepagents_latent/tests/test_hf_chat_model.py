@@ -23,6 +23,7 @@ from deepagents_latent.hf_chat_model import (
     SyntheticChatTokenizer,
     cache_seq_len,
     crop_cache,
+    generate_bound,
     generate_with_cache,
 )
 from deepagents_latent.instrumentation import RunMetrics
@@ -92,7 +93,7 @@ class PlanSection11TrapTests(unittest.TestCase):
         chat = LocalHFChatModel(model=stub_model, tokenizer=self.tokenizer, max_new_tokens=128)
         bound = chat.bind_tools([read_file])
 
-        res = bound._generate([SimpleMessage(type="human", content="Inspect srcpkg/stats.py")])
+        res = generate_bound(bound, [SimpleMessage(type="human", content="Inspect srcpkg/stats.py")])
         msg = res.generations[0].message
 
         self.assertIn("<tools>", res.llm_output["rendered_prompt"])
