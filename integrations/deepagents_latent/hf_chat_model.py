@@ -29,6 +29,7 @@ from .instrumentation import CallRecord, RunMetrics
 from .tool_calling import extract_tool_calls, format_tools, lc_messages_to_hf
 
 LATENT_SLOT = "<|latent_handoff|>"
+LOCAL_PROVIDER = "recursivemas_local"
 
 try:
     from langchain_core.callbacks import CallbackManagerForLLMRun
@@ -68,6 +69,8 @@ class SimpleMessage:
 @dataclass
 class SimpleAIMessage(SimpleMessage):
     type: str = "ai"
+    usage_metadata: dict[str, int] = field(default_factory=dict)
+    response_metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -80,6 +83,13 @@ class SimpleChatGeneration:
 class SimpleChatResult:
     generations: list[SimpleChatGeneration]
     llm_output: dict[str, Any] = field(default_factory=dict)
+
+
+def _render_turn(msg: Mapping[str, Any]) -> str:
+    calls = "".join(
+        f"\n<tool_call>\n{json.dumps(c['function'], sort_keys=True)}\n</tool_call>" for c in msg.get("tool_calls", ())
+    )
+    return f"<|im_start|>{msg.get('role', 'user')}\n{msg.get('content', '')}{calls}<|im_end|>\n"
 
 
 class SyntheticChatTokenizer:
@@ -189,9 +199,7 @@ class SyntheticChatTokenizer:
                 f"<tools>\n{tool_block}\n</tools><|im_end|>\n"
             )
         for msg in messages:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+            parts.append(_render_turn(msg))
         if add_generation_prompt:
             parts.append("<|im_start|>assistant\n")
         rendered = "".join(parts)
@@ -364,7 +372,7 @@ def _normalize_messages_to_hf(messages: Sequence[Any]) -> list[dict[str, str]]:
     return lc_messages_to_hf(list(messages))
 
 
-def _render_prompt_text(
+def render_prompt_text(
     tokenizer: Any,
     messages: Sequence[Any],
     tools: list[dict[str, Any]] | None = None,
@@ -397,15 +405,15 @@ def _render_prompt_text(
             f"<|im_start|>system\n<tools>\n{tool_json}\n</tools><|im_end|>\n"
         )
     for msg in hf_msgs:
-        parts.append(f"<|im_start|>{msg['role']}\n{msg['content']}<|im_end|>\n")
+        parts.append(_render_turn(msg))
     parts.append("<|im_start|>assistant\n")
     return "".join(parts)
 
 
-def _make_ai_message(content: str, tool_calls: list[dict[str, Any]]) -> Any:
+def _make_ai_message(**fields: Any) -> Any:
     if HAS_LANGCHAIN_CORE and _LCAIMessage is not None:
-        return _LCAIMessage(content=content, tool_calls=tool_calls)
-    return SimpleAIMessage(content=content, tool_calls=tool_calls)
+        return _LCAIMessage(**fields)
+    return SimpleAIMessage(**fields)
 
 
 def _make_chat_result(message: Any, llm_output: dict[str, Any]) -> Any:
@@ -489,65 +497,61 @@ class _LocalHFChatModelCore:
             ids = ids[0]
         return [int(x) for x in ids]
 
-    def _build_inputs_embeds_with_latent(
-        self,
-        prompt_text: str,
-        latent_bundle: torch.Tensor,
-        *,
-        slot_marker: str | None = None,
+    def _build_inputs_embeds_with_latents(
+        self, prompt_text: str, latent_bundles: Sequence[torch.Tensor]
     ) -> tuple[torch.Tensor, torch.Tensor, int]:
-        marker = slot_marker or self.slot_marker
+        """Replace the i-th slot marker in `prompt_text` with the i-th `[T, D]` bundle."""
+        segments = prompt_text.split(self.slot_marker)
+        if len(segments) - 1 != len(latent_bundles):
+            raise ValueError(
+                f"prompt has {len(segments) - 1} latent slots but {len(latent_bundles)} bundles were given"
+            )
         device = self._resolve_device()
         embed_layer = self.model.get_input_embeddings()
         embed_dtype = embed_layer.weight.dtype
         hidden_size = int(embed_layer.weight.size(-1))
 
-        bundle = latent_bundle
-        if bundle.dim() == 2:
-            bundle = bundle.unsqueeze(0)
-        if bundle.dim() != 3:
-            raise ValueError(f"latent_bundle must be 2D [T, D] or 3D [1, T, D], got {tuple(bundle.shape)}")
-        if bundle.size(-1) != hidden_size:
-            raise ValueError(
-                f"latent_bundle hidden dim {bundle.size(-1)} != model hidden_size {hidden_size}"
-            )
-        if not torch.isfinite(bundle).all():
-            raise ValueError("latent_bundle contains NaN or Inf")
-        bundle = bundle.to(device=device, dtype=embed_dtype)
-
-        if marker and marker in prompt_text:
-            prefix_text, suffix_text = prompt_text.split(marker, 1)
-        else:
-            prefix_text, suffix_text = prompt_text, ""
-
-        prefix_ids = self._encode_ids(prefix_text)
-        suffix_ids = self._encode_ids(suffix_text)
         parts: list[torch.Tensor] = []
-        if prefix_ids:
-            p_tensor = torch.tensor([prefix_ids], dtype=torch.long, device=device)
-            parts.append(embed_layer(p_tensor).to(embed_dtype))
-        parts.append(bundle)
-        if suffix_ids:
-            s_tensor = torch.tensor([suffix_ids], dtype=torch.long, device=device)
-            parts.append(embed_layer(s_tensor).to(embed_dtype))
+        text_prompt_tokens = 0
+        for index, segment in enumerate(segments):
+            ids = self._encode_ids(segment)
+            if ids:
+                text_prompt_tokens += len(ids)
+                parts.append(embed_layer(torch.tensor([ids], dtype=torch.long, device=device)).to(embed_dtype))
+            if index < len(latent_bundles):
+                bundle = latent_bundles[index]
+                if bundle.dim() != 2 or bundle.size(-1) != hidden_size:
+                    raise ValueError(f"latent bundle must be [T, {hidden_size}], got {tuple(bundle.shape)}")
+                if not torch.isfinite(bundle).all():
+                    raise ValueError("latent bundle contains NaN or Inf")
+                parts.append(bundle.unsqueeze(0).to(device=device, dtype=embed_dtype))
 
         inputs_embeds = torch.cat(parts, dim=1)
         attention_mask = torch.ones(inputs_embeds.shape[:2], dtype=torch.long, device=device)
-        text_prompt_tokens = len(prefix_ids) + len(suffix_ids)
         return inputs_embeds, attention_mask, text_prompt_tokens
+
+    def _check_context(self, prompt_len: int, max_new_tokens: int) -> None:
+        limit = getattr(getattr(self.model, "config", None), "max_position_embeddings", None)
+        if limit is not None and prompt_len + max_new_tokens > limit:
+            raise ValueError(f"prompt ({prompt_len}) + max_new_tokens ({max_new_tokens}) exceeds context {limit}")
+
+    def _decode(self, new_tokens: torch.Tensor) -> str:
+        return self.tokenizer.decode(new_tokens, skip_special_tokens=True)
 
     def generate_with_latent(
         self,
         messages: Sequence[Any],
         *,
-        latent_bundle: torch.Tensor | None = None,
-        slot_marker: str | None = None,
+        latent_bundles: Sequence[torch.Tensor] | None = None,
         tools: Sequence[Any] | None = None,
         max_new_tokens: int | None = None,
         past_key_values: Any = None,
         **kwargs: Any,
     ) -> Any:
-        """Run one turn with optional post-outer-link `latent_bundle` injection."""
+        """Run one turn with optional post-outer-link latent injection.
+
+        `latent_bundles` holds one `[T, D]` tensor per slot marker in the rendered prompt.
+        """
         t0 = time.perf_counter()
         formatted_tools: list[dict[str, Any]] | None
         if tools is None:
@@ -557,7 +561,7 @@ class _LocalHFChatModelCore:
         else:
             formatted_tools = format_tools(tools)
 
-        prompt_text = _render_prompt_text(self.tokenizer, messages, tools=formatted_tools)
+        prompt_text = render_prompt_text(self.tokenizer, messages, tools=formatted_tools)
         max_toks = int(max_new_tokens if max_new_tokens is not None else self.max_new_tokens)
         pad_id = getattr(self.tokenizer, "pad_token_id", None)
         eos_id = getattr(self.tokenizer, "eos_token_id", None)
@@ -572,11 +576,12 @@ class _LocalHFChatModelCore:
             if key in kwargs and kwargs[key] is not None:
                 gen_extra[key] = kwargs[key]
 
-        if latent_bundle is not None:
-            inputs_embeds, attention_mask, prompt_tokens = self._build_inputs_embeds_with_latent(
-                prompt_text, latent_bundle, slot_marker=slot_marker
+        if latent_bundles:
+            inputs_embeds, attention_mask, prompt_tokens = self._build_inputs_embeds_with_latents(
+                prompt_text, latent_bundles
             )
-            latent_steps = int(latent_bundle.shape[-2])
+            latent_steps = sum(int(b.size(0)) for b in latent_bundles)
+            self._check_context(int(inputs_embeds.size(1)), max_toks)
             sequences = generate_from_embeds(
                 self.model,
                 inputs_embeds,
@@ -604,6 +609,7 @@ class _LocalHFChatModelCore:
             attention_mask = torch.ones_like(input_ids, dtype=torch.long)
             prompt_tokens = int(input_ids.size(1))
             latent_steps = 0
+            self._check_context(prompt_tokens, max_toks)
             sequences = generate_with_cache(
                 self.model,
                 input_ids,
@@ -618,8 +624,8 @@ class _LocalHFChatModelCore:
             new_tokens = sequences[0, prompt_tokens:] if sequences.size(1) > prompt_tokens else sequences[0]
             call_kind = "generate"
 
-        raw_text = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
-        content, tool_calls = extract_tool_calls(raw_text)
+        raw_text = self._decode(new_tokens)
+        content, tool_calls = extract_tool_calls(raw_text, formatted_tools)
         completion_tokens = int(new_tokens.numel())
         wall_seconds = time.perf_counter() - t0
 
@@ -635,7 +641,16 @@ class _LocalHFChatModelCore:
                 )
             )
 
-        message = _make_ai_message(content=content, tool_calls=tool_calls)
+        message = _make_ai_message(
+            content=content,
+            tool_calls=tool_calls,
+            usage_metadata={
+                "input_tokens": prompt_tokens,
+                "output_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+            response_metadata={"latent_rows_injected": latent_steps},
+        )
         llm_output = {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
@@ -643,7 +658,7 @@ class _LocalHFChatModelCore:
             "wall_clock_seconds": wall_seconds,
             "rendered_prompt": prompt_text,
             "raw_text": raw_text,
-            "used_latent_injection": latent_bundle is not None,
+            "token_ids": new_tokens.tolist(),
         }
         return _make_chat_result(message=message, llm_output=llm_output)
 
@@ -676,6 +691,10 @@ if HAS_LANGCHAIN_CORE and _LCBaseChatModel is not None:
             if tool_choice is not None:
                 bind_kwargs["tool_choice"] = tool_choice
             return self.bind(tools=formatted, **bind_kwargs)
+
+        def _get_ls_params(self, stop: list[str] | None = None, **kwargs: Any) -> Any:
+            """Report the provider name that `graph.py` registers its harness profile under."""
+            return {**super()._get_ls_params(stop=stop, **kwargs), "ls_provider": LOCAL_PROVIDER}
 
         def _generate(
             self,
@@ -742,15 +761,3 @@ else:
         def invoke(self, messages: Sequence[Any], **kwargs: Any) -> SimpleAIMessage:
             result = self._generate(messages, **kwargs)
             return result.generations[0].message
-
-
-def generate_bound(chat_model: Any, messages: Sequence[Any], **kwargs: Any) -> Any:
-    """Call `_generate` on a `bind_tools(...)` result without losing the bound tools.
-
-    LangChain's `RunnableBinding` proxies `_generate` straight to the wrapped model and
-    drops its bound kwargs, so calling it directly renders a prompt with no tool schemas.
-    """
-    bound = getattr(chat_model, "bound", None)
-    if bound is None:
-        return chat_model._generate(messages, **kwargs)
-    return bound._generate(messages, **{**chat_model.kwargs, **kwargs})

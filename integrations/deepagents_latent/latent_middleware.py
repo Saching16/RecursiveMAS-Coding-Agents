@@ -1,361 +1,211 @@
-"""Delegation-boundary middleware and schema-validated state transport for Exp 0.
+"""Deep Agents middleware that carries and logs the worker -> orchestrator handoff.
 
-Supports `text_da` (natural-language handoff) and `latent_da` (post-outer-link
-latent bundle + minimal `ToolMessage` stub per `PLAN.md` §6).
+Both arms run the same stock `SubAgent` graph with the same two middleware. Only
+`latent` differs:
 
-Avoids the `PrivateStateAttr` trap (`PLAN.md` §11): `PrivateStateAttr` is
-`OmitFromSchema(input=True, output=True)`, which causes LangGraph to silently
-strip input keys passed to `.invoke()`. Instead, this module uses `OmitFromOutput`
-when `langgraph` is installed and an explicit state container fallback otherwise,
-ensuring callers can always pass latent bundles INTO a role/subagent while keeping
-raw tensors out of serialized public outputs.
+- text: the worker's final message becomes the `ToolMessage`, as Deep Agents does by default.
+- latent: the worker's final message is replaced by a stub, and a post-outer-link bundle
+  travels on the `handoffs` state key. At each orchestrator model call the bundle is
+  spliced into the prompt right after its stub, so it stays in context on later turns
+  just as the text would.
+
+`handoffs` must not be marked `OmitFromOutput` or `PrivateStateAttr`: either would strip
+it from the state the worker returns (`PLAN.md` §11).
 """
 
 from __future__ import annotations
 
-import json
-import math
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, NotRequired
 
-from .latent_backend import LatentBundle
+import torch
+from langchain.agents.middleware import AgentMiddleware
+from langchain.agents.middleware.types import AgentState, PrivateStateAttr
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
+from langgraph.types import Command
 
-LATENT_STUB_TEXT = "result delivered via latent channel"
-VALID_CONDITIONS = ("text_da", "latent_da", "latent_plus_text_da")
-
-REQUIRED_HANDOFF_FIELDS = (
-    "run_id",
-    "task_id",
-    "condition",
-    "source_role",
-    "target_role",
-    "handoff_index",
-    "text_handoff",
-    "latent_shape",
-    "latent_norm",
-    "cos_in_out",
-    "prompt_tokens",
-    "completion_tokens",
-    "wall_clock_seconds",
-    "gpu_seconds",
-    "error",
-)
+from .handoff_log import LATENT_STUB_TEXT, HandoffLog
+from .hf_chat_model import LATENT_SLOT, render_prompt_text
+from .instrumentation import RunMetrics
+from .latent_backend import LatentBundle, LatentRecursiveBackend
 
 
-class _FallbackOmitFromOutput:
-    """Fallback metadata marker matching LangGraph's `OmitFromOutput` intent."""
+@dataclass(eq=False)
+class Handoff:
+    """What a finished worker returns on graph state."""
 
-    input: bool = False
-    output: bool = True
-
-
-def _resolve_omit_from_output() -> tuple[Any, bool]:
-    for module_name in ("langgraph.channels", "langgraph.graph", "langgraph.types"):
-        try:
-            mod = __import__(module_name, fromlist=["OmitFromOutput"])
-            marker = getattr(mod, "OmitFromOutput", None)
-            if marker is not None:
-                return marker, True
-        except ImportError:
-            continue
-    return _FallbackOmitFromOutput, False
-
-
-OmitFromOutput, HAS_LANGGRAPH_OMIT = _resolve_omit_from_output()
-
-
-class DelegationStateSchema(TypedDict, total=False):
-    """LangGraph-compatible state schema using `OmitFromOutput` (never `PrivateStateAttr`)."""
-
-    condition: str
-    messages: list[Any]
-    text_handoffs: list[str]
-    pending_latent_bundle: Annotated[Any, OmitFromOutput]
-    handoff_records: list[dict[str, Any]]
-    round_index: int
-
-
-@dataclass
-class HandoffRecord:
-    """Exact Exp 0 handoff log record (`experiments/exp0-harness-spike.md` §Handoff Log Schema)."""
-
-    run_id: str
-    task_id: str
-    condition: str
-    source_role: str
-    target_role: str
-    handoff_index: int
-    text_handoff: str
-    latent_shape: list[int] | None
-    latent_norm: float | None
-    cos_in_out: float | None
+    handoff_id: str
+    text: str
     prompt_tokens: int
     completion_tokens: int
     wall_clock_seconds: float
-    gpu_seconds: float | None
-    error: str | None
-    round_index: int = 0
-    edge_key: str | None = None
-    receiver_injection_delta: float | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+    bundle: LatentBundle | None = None
 
 
-@dataclass
-class DelegationState:
-    """Explicit state container preserving latent inputs across `.invoke()` boundaries."""
+def _merge_handoffs(left: dict[str, Handoff] | None, right: dict[str, Handoff] | None) -> dict[str, Handoff]:
+    return {**(left or {}), **(right or {})}
 
-    run_id: str
-    task_id: str
-    condition: str
-    messages: list[Any] = field(default_factory=list)
-    text_handoffs: list[str] = field(default_factory=list)
-    pending_latent_bundle: LatentBundle | None = None
-    handoff_records: list[HandoffRecord] = field(default_factory=list)
-    round_index: int = 0
 
-    def apply_input(self, incoming: Mapping[str, Any]) -> "DelegationState":
-        """Accept caller-supplied state keys without silently dropping `pending_latent_bundle`."""
-        if "messages" in incoming and incoming["messages"] is not None:
-            self.messages = list(incoming["messages"])
-        if "text_handoffs" in incoming and incoming["text_handoffs"] is not None:
-            self.text_handoffs = list(incoming["text_handoffs"])
-        if "pending_latent_bundle" in incoming:
-            self.pending_latent_bundle = incoming["pending_latent_bundle"]
-        if "round_index" in incoming and incoming["round_index"] is not None:
-            self.round_index = int(incoming["round_index"])
-        return self
+class HandoffState(AgentState):
+    handoffs: NotRequired[Annotated[dict[str, Handoff], _merge_handoffs]]
+    worker_started_at: NotRequired[Annotated[float, PrivateStateAttr]]
 
-    def to_public_output(self) -> dict[str, Any]:
-        """Serialize state while omitting raw tensor payloads (`OmitFromOutput` semantics)."""
+
+class WorkerHandoffMiddleware(AgentMiddleware):
+    """Packages the worker's result when it finishes."""
+
+    state_schema = HandoffState
+
+    def __init__(
+        self,
+        backend: LatentRecursiveBackend,
+        *,
+        latent: bool,
+        latent_steps: int,
+        system_prompt: str,
+        metrics: RunMetrics | None = None,
+    ) -> None:
+        super().__init__()
+        self._backend = backend
+        self._latent = latent
+        self._latent_steps = latent_steps
+        self._system_prompt = system_prompt
+        self._metrics = metrics
+
+    def before_agent(self, state: Any, runtime: Any) -> dict[str, Any]:
+        return {"worker_started_at": time.perf_counter()}
+
+    def after_agent(self, state: Any, runtime: Any) -> dict[str, Any]:
+        messages = state["messages"]
+        replies = [m for m in messages if isinstance(m, AIMessage)]
+        usage = [m.usage_metadata for m in replies if m.usage_metadata]
+        update: dict[str, Any] = {}
+        bundle = None
+        if self._latent:
+            transcript = render_prompt_text(
+                self._backend.endpoints["worker"].tokenizer, [SystemMessage(self._system_prompt), *messages]
+            )
+            bundle = self._backend.produce_handoff(
+                "worker",
+                "orchestrator",
+                transcript,
+                latent_steps=self._latent_steps,
+                metrics=self._metrics,
+                rendered=True,
+            )
+            # Deep Agents returns the last non-empty AI message as the ToolMessage.
+            update["messages"] = [AIMessage(LATENT_STUB_TEXT)]
+        handoff = Handoff(
+            handoff_id=uuid.uuid4().hex,
+            text=next((m.text for m in reversed(replies) if m.text.strip()), ""),
+            prompt_tokens=sum(u["input_tokens"] for u in usage),
+            completion_tokens=sum(u["output_tokens"] for u in usage),
+            wall_clock_seconds=time.perf_counter() - state["worker_started_at"],
+            bundle=bundle,
+        )
+        return {**update, "handoffs": {handoff.handoff_id: handoff}}
+
+
+class OrchestratorHandoffMiddleware(AgentMiddleware):
+    """Logs each `task` result and, in the latent arm, injects its bundle."""
+
+    state_schema = HandoffState
+
+    def __init__(self, log: HandoffLog, *, latent: bool, output_dir: Path) -> None:
+        super().__init__()
+        self._log = log
+        self._latent = latent
+        self._output_dir = output_dir
+
+    def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        if request.tool_call["name"] != "task":
+            return handler(request)
+        rounds = sum(
+            isinstance(m, AIMessage) and any(c["name"] == "task" for c in m.tool_calls)
+            for m in request.state["messages"]
+        )
+        boundary = {
+            "round_index": rounds - 1,
+            "task_description": str(request.tool_call["args"].get("description", "")),
+        }
+        try:
+            result = handler(request)
+        except Exception as exc:
+            self._log.add(
+                handoff_id=uuid.uuid4().hex, error={"type": type(exc).__name__, "message": str(exc)[:500]}, **boundary
+            )
+            raise
+        if not isinstance(result, Command):
+            return result  # An unknown subagent name: no worker ran.
+
+        known = request.state.get("handoffs") or {}
+        new = {k: v for k, v in result.update.get("handoffs", {}).items() if k not in known}
+        if len(new) != 1:
+            raise RuntimeError(f"expected one new handoff from a task call, got {len(new)}")
+        ((handoff_id, handoff),) = new.items()
+        self._log.add(
+            handoff_id=handoff_id,
+            text_handoff=handoff.text,
+            prompt_tokens=handoff.prompt_tokens,
+            completion_tokens=handoff.completion_tokens,
+            wall_clock_seconds=handoff.wall_clock_seconds,
+            **boundary,
+            **(self._latent_fields(handoff_id, handoff.bundle) if self._latent else {}),
+        )
+        (message,) = result.update["messages"]
+        tagged = message.model_copy(
+            update={"additional_kwargs": {**message.additional_kwargs, "handoff_id": handoff_id}}
+        )
+        return Command(update={**result.update, "handoffs": new, "messages": [tagged]})
+
+    def _latent_fields(self, handoff_id: str, bundle: LatentBundle) -> dict[str, Any]:
+        relative = Path("latents") / f"{handoff_id}.pt"
+        (self._output_dir / "latents").mkdir(parents=True, exist_ok=True)
+        torch.save(bundle.tensor.cpu(), self._output_dir / relative)
+        direct = bundle.cos_in_out_mode == "direct"
         return {
-            "run_id": self.run_id,
-            "task_id": self.task_id,
-            "condition": self.condition,
-            "text_handoffs": list(self.text_handoffs),
-            "handoff_records": [r.to_dict() for r in self.handoff_records],
-            "round_index": self.round_index,
+            "outer_link_key": bundle.edge_key,
+            "latent_shape": list(bundle.tensor.shape),
+            "latent_norm": bundle.latent_norm,
+            "latent_artifact_path": str(relative),
+            "cos_in_out": bundle.cos_in_out if direct else None,
+            "cos_in_out_null_reason": None if direct else "source and target hidden widths differ",
+            "effective_latent_steps": int(bundle.tensor.size(0)),
+            "receiver_consumed_latent": False,
+            "gpu_seconds": bundle.gpu_seconds,
         }
 
+    def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        messages: list[Any] = []
+        delivered: list[Handoff] = []
+        for message in request.messages:
+            handoff_id = message.additional_kwargs.get("handoff_id") if isinstance(message, ToolMessage) else None
+            if handoff_id is not None:
+                record = self._log.get(handoff_id)
+                if record.text_handoff_seen_by_receiver is None:
+                    record.text_handoff_seen_by_receiver = message.text
+                if self._latent:
+                    if message.text != LATENT_STUB_TEXT:
+                        raise RuntimeError("the latent arm's ToolMessage must hold only the stub")
+                    delivered.append(request.state["handoffs"][handoff_id])
+                    message = message.model_copy(update={"content": f"{message.text}\n{LATENT_SLOT}"})
+            messages.append(message)
+        if not delivered:
+            return handler(request)
 
-@dataclass
-class ModelCallRequest:
-    """Minimal `ModelRequest`-shaped carrier for `wrap_model_call` middleware."""
-
-    messages: list[Any]
-    state: DelegationState | dict[str, Any]
-    kwargs: dict[str, Any] = field(default_factory=dict)
-
-
-def _is_finite_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
-
-
-def validate_handoff_records(
-    records: Sequence[Mapping[str, Any]],
-    *,
-    expected_condition: str | None = None,
-    expected_transitions: Sequence[tuple[str, str]] | None = None,
-) -> list[str]:
-    """Validate handoff records against `experiments/exp0-harness-spike.md` schema.
-
-    Returns a list of human-readable error strings; an empty list means 100% valid.
-    """
-    errors: list[str] = []
-    if not records:
-        return ["no handoff records present"]
-
-    prev_index = -1
-    observed_transitions: list[tuple[str, str]] = []
-
-    for pos, rec in enumerate(records):
-        missing = [k for k in REQUIRED_HANDOFF_FIELDS if k not in rec]
-        if missing:
-            errors.append(f"record[{pos}] missing required fields: {missing}")
-            continue
-
-        cond = rec["condition"]
-        if cond not in VALID_CONDITIONS:
-            errors.append(f"record[{pos}] invalid condition: {cond!r}")
-        if expected_condition is not None and cond != expected_condition:
-            errors.append(f"record[{pos}] expected condition {expected_condition!r}, got {cond!r}")
-
-        if not isinstance(rec["run_id"], str) or not rec["run_id"].strip():
-            errors.append(f"record[{pos}] empty run_id")
-        if not isinstance(rec["task_id"], str) or not rec["task_id"].strip():
-            errors.append(f"record[{pos}] empty task_id")
-        if not isinstance(rec["source_role"], str) or not rec["source_role"].strip():
-            errors.append(f"record[{pos}] empty source_role")
-        if not isinstance(rec["target_role"], str) or not rec["target_role"].strip():
-            errors.append(f"record[{pos}] empty target_role")
-
-        idx = rec["handoff_index"]
-        if not isinstance(idx, int) or isinstance(idx, bool) or idx <= prev_index:
-            errors.append(f"record[{pos}] non-monotonic handoff_index={idx!r} (prev={prev_index})")
-        else:
-            prev_index = idx
-
-        observed_transitions.append((str(rec["source_role"]), str(rec["target_role"])))
-
-        if not isinstance(rec["text_handoff"], str):
-            errors.append(f"record[{pos}] text_handoff must be str")
-        elif cond == "text_da" and not rec["text_handoff"].strip():
-            errors.append(f"record[{pos}] text_handoff must be non-empty for text_da")
-        elif cond == "latent_da" and not rec["text_handoff"].strip():
-            errors.append(
-                f"record[{pos}] text_handoff should record stub/reason when empty by design in latent_da"
+        bundles = [h.bundle.tensor for h in delivered]
+        response = handler(
+            request.override(
+                messages=messages, model_settings={**request.model_settings, "latent_bundles": bundles}
             )
-
-        if cond in ("latent_da", "latent_plus_text_da"):
-            shape = rec["latent_shape"]
-            if (
-                not isinstance(shape, list)
-                or not shape
-                or not all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in shape)
-            ):
-                errors.append(f"record[{pos}] invalid latent_shape={shape!r} for {cond}")
-            if not _is_finite_number(rec["latent_norm"]):
-                errors.append(f"record[{pos}] non-finite latent_norm={rec['latent_norm']!r} for {cond}")
-            if not _is_finite_number(rec["cos_in_out"]):
-                errors.append(f"record[{pos}] non-finite cos_in_out={rec['cos_in_out']!r} for {cond}")
-
-        for tok_field in ("prompt_tokens", "completion_tokens"):
-            val = rec[tok_field]
-            if not isinstance(val, int) or isinstance(val, bool) or val < 0:
-                errors.append(f"record[{pos}] invalid {tok_field}={val!r}")
-
-        if not _is_finite_number(rec["wall_clock_seconds"]) or float(rec["wall_clock_seconds"]) < 0:
-            errors.append(f"record[{pos}] invalid wall_clock_seconds={rec['wall_clock_seconds']!r}")
-
-        gpu_s = rec["gpu_seconds"]
-        if gpu_s is not None and (not _is_finite_number(gpu_s) or float(gpu_s) < 0):
-            errors.append(f"record[{pos}] invalid gpu_seconds={gpu_s!r}")
-
-        if rec["error"] is not None and not isinstance(rec["error"], (str, dict)):
-            errors.append(f"record[{pos}] invalid error={rec['error']!r}")
-
-    if expected_transitions is not None and observed_transitions != list(expected_transitions):
-        errors.append(
-            f"transitions mismatch: expected {list(expected_transitions)}, got {observed_transitions}"
         )
-
-    return errors
-
-
-class LatentDelegationMiddleware:
-    """Bridges delegation state (`text_da` / `latent_da`) into model calls and handoff logs."""
-
-    def __init__(self, condition: str) -> None:
-        if condition not in VALID_CONDITIONS:
-            raise ValueError(f"Unsupported condition: {condition!r}; expected one of {VALID_CONDITIONS}")
-        self.condition = condition
-
-    def emit_handoff(
-        self,
-        state: DelegationState,
-        *,
-        source_role: str,
-        target_role: str,
-        text_output: str,
-        prompt_tokens: int,
-        completion_tokens: int,
-        wall_clock_seconds: float,
-        latent_bundle: LatentBundle | None = None,
-        gpu_seconds: float | None = None,
-        error: str | None = None,
-    ) -> HandoffRecord:
-        """Record one delegation boundary and stage the payload for `target_role`."""
-        handoff_index = len(state.handoff_records)
-
-        if self.condition == "text_da":
-            text_payload = text_output.strip() or f"[{source_role} -> {target_role} handoff]"
-            state.text_handoffs.append(text_payload)
-            state.pending_latent_bundle = None
-            record = HandoffRecord(
-                run_id=state.run_id,
-                task_id=state.task_id,
-                condition=self.condition,
-                source_role=source_role,
-                target_role=target_role,
-                handoff_index=handoff_index,
-                text_handoff=text_payload,
-                latent_shape=None,
-                latent_norm=None,
-                cos_in_out=None,
-                prompt_tokens=int(prompt_tokens),
-                completion_tokens=int(completion_tokens),
-                wall_clock_seconds=float(wall_clock_seconds),
-                gpu_seconds=gpu_seconds,
-                error=error,
-                round_index=state.round_index,
-            )
-        else:
-            if latent_bundle is None:
-                raise ValueError(f"latent_bundle is required for condition={self.condition!r}")
-            text_payload = (
-                LATENT_STUB_TEXT
-                if self.condition == "latent_da"
-                else (text_output.strip() or LATENT_STUB_TEXT)
-            )
-            state.text_handoffs.append(text_payload)
-            state.pending_latent_bundle = latent_bundle
-            record = HandoffRecord(
-                run_id=state.run_id,
-                task_id=state.task_id,
-                condition=self.condition,
-                source_role=source_role,
-                target_role=target_role,
-                handoff_index=handoff_index,
-                text_handoff=text_payload,
-                latent_shape=list(latent_bundle.latent_shape),
-                latent_norm=float(latent_bundle.latent_norm),
-                cos_in_out=float(latent_bundle.cos_in_out),
-                prompt_tokens=int(prompt_tokens),
-                completion_tokens=int(completion_tokens),
-                wall_clock_seconds=float(wall_clock_seconds + latent_bundle.wall_clock_seconds),
-                gpu_seconds=latent_bundle.gpu_seconds if gpu_seconds is None else gpu_seconds,
-                error=error,
-                round_index=latent_bundle.round_index,
-                edge_key=latent_bundle.edge_key,
-            )
-
-        state.handoff_records.append(record)
-        return record
-
-    def wrap_model_call(
-        self,
-        request: ModelCallRequest,
-        handler: Callable[[ModelCallRequest], Any],
-    ) -> Any:
-        """Read `pending_latent_bundle` from `request.state` and bind it onto the model call."""
-        bundle: LatentBundle | None
-        if isinstance(request.state, DelegationState):
-            bundle = request.state.pending_latent_bundle
-        elif isinstance(request.state, Mapping):
-            bundle = request.state.get("pending_latent_bundle")
-        else:
-            bundle = getattr(request.state, "pending_latent_bundle", None)
-
-        if self.condition in ("latent_da", "latent_plus_text_da") and bundle is not None:
-            request.kwargs["latent_bundle"] = bundle.tensor if isinstance(bundle, LatentBundle) else bundle
-
-        response = handler(request)
-
-        # Clear staged bundle after consumption so subsequent non-delegation calls don't reuse it.
-        if isinstance(request.state, DelegationState):
-            request.state.pending_latent_bundle = None
-        elif isinstance(request.state, dict) and "pending_latent_bundle" in request.state:
-            request.state["pending_latent_bundle"] = None
-
+        injected = response.result[-1].response_metadata.get("latent_rows_injected", 0)
+        if injected != sum(b.size(0) for b in bundles):
+            raise RuntimeError(f"receiver injected {injected} latent rows, expected {sum(b.size(0) for b in bundles)}")
+        for handoff in delivered:
+            self._log.get(handoff.handoff_id).receiver_consumed_latent = True
         return response
-
-    @staticmethod
-    def write_handoffs_jsonl(path: Path, records: Sequence[HandoffRecord | Mapping[str, Any]]) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as handle:
-            for rec in records:
-                payload = rec.to_dict() if isinstance(rec, HandoffRecord) else dict(rec)
-                handle.write(json.dumps(payload, sort_keys=True) + "\n")

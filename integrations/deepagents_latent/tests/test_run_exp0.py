@@ -1,12 +1,12 @@
-"""End-to-end unit tests for Exp 0 harness runner (`run_exp0.py`) and handoff schema validation.
+"""End-to-end tests for the Exp 0 runner (`run_exp0.py`).
 
-Run with: .venv/bin/python -m unittest discover -s integrations/deepagents_latent/tests -p 'test_*.py' -v
+The graph tests need `integrations/deepagents_latent/requirements.txt` and are skipped without it.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import json
-import math
 import os
 import pathlib
 import shutil
@@ -19,161 +19,18 @@ _INTEGRATIONS_DIR = str(pathlib.Path(__file__).resolve().parents[2])
 if _INTEGRATIONS_DIR not in sys.path:
     sys.path.insert(0, _INTEGRATIONS_DIR)
 
-from deepagents_latent import run_exp0
-from deepagents_latent.latent_middleware import (
-    LATENT_STUB_TEXT,
-    REQUIRED_HANDOFF_FIELDS,
-    validate_handoff_records,
-)
+import torch
+
+from deepagents_latent import hf_chat_model, run_exp0
+from deepagents_latent.handoff_log import LATENT_STUB_TEXT
+
+HAS_DEEPAGENTS = importlib.util.find_spec("deepagents") is not None
 
 
-def _snapshot_tree(root: pathlib.Path) -> dict[str, bytes]:
-    return {
-        str(p.relative_to(root)): p.read_bytes()
-        for p in sorted(root.rglob("*"))
-        if p.is_file() and "__pycache__" not in p.parts
-    }
-
-
-class Exp0HarnessTests(unittest.TestCase):
-    def test_shared_graph_config_differs_only_in_delegation_backend(self) -> None:
-        text_cfg = run_exp0.build_shared_graph_config("text_da")
-        latent_cfg = run_exp0.build_shared_graph_config("latent_da")
-
-        self.assertNotEqual(text_cfg["delegation_backend"], latent_cfg["delegation_backend"])
-        text_rest = {k: v for k, v in text_cfg.items() if k != "delegation_backend"}
-        latent_rest = {k: v for k, v in latent_cfg.items() if k != "delegation_backend"}
-        self.assertEqual(text_rest, latent_rest)
-        self.assertEqual(text_cfg["roles"], ["plan", "implement", "review"])
-        self.assertEqual(text_cfg["transitions"], [["plan", "implement"], ["implement", "review"]])
-
-    def test_run_exp0_text_da_and_latent_da_smoke_and_fixture_isolation(self) -> None:
-        before_fixture = _snapshot_tree(run_exp0.GOLDEN_REPO_DIR)
-
-        with tempfile.TemporaryDirectory(prefix="exp0_smoke_test_") as tmp:
-            tmp_path = pathlib.Path(tmp)
-            text_out = tmp_path / "text_da"
-            latent_out = tmp_path / "latent_da"
-
-            rc_text = run_exp0.main(
-                [
-                    "--condition",
-                    "text_da",
-                    "--smoke",
-                    "--output_dir",
-                    str(text_out),
-                    "--seed",
-                    "42",
-                    "--device",
-                    "cpu",
-                    "--max_new_tokens",
-                    "6",
-                    "--quiet",
-                ]
-            )
-            self.assertEqual(rc_text, 0)
-
-            rc_latent = run_exp0.main(
-                [
-                    "--condition",
-                    "latent_da",
-                    "--smoke",
-                    "--output_dir",
-                    str(latent_out),
-                    "--seed",
-                    "42",
-                    "--device",
-                    "cpu",
-                    "--latent_steps",
-                    "3",
-                    "--max_new_tokens",
-                    "6",
-                    "--quiet",
-                ]
-            )
-            self.assertEqual(rc_latent, 0)
-
-            # Verify text_da artifacts & handoff log schema.
-            text_summary = json.loads((text_out / "run_summary.json").read_text(encoding="utf-8"))
-            self.assertTrue(text_summary["schema_valid"])
-            self.assertEqual(text_summary["schema_errors"], [])
-            self.assertEqual(text_summary["handoff_count"], 2)
-            self.assertEqual(text_summary["test_result"]["total_tests"], 8)
-            self.assertEqual(
-                text_summary["test_result"]["failures"] + text_summary["test_result"]["errors"], 3
-            )
-            self.assertIn("sandbox", text_summary["test_result"]["sandbox_mode"])
-
-            text_records = [
-                json.loads(line)
-                for line in (text_out / "handoffs.jsonl").read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-            self.assertEqual(
-                validate_handoff_records(
-                    text_records,
-                    expected_condition="text_da",
-                    expected_transitions=run_exp0.TRANSITIONS,
-                ),
-                [],
-            )
-            for rec in text_records:
-                for field in REQUIRED_HANDOFF_FIELDS:
-                    self.assertIn(field, rec)
-                self.assertTrue(rec["text_handoff"].strip())
-                self.assertIsNone(rec["latent_shape"])
-
-            # Verify latent_da artifacts & handoff log schema.
-            latent_summary = json.loads((latent_out / "run_summary.json").read_text(encoding="utf-8"))
-            self.assertTrue(latent_summary["schema_valid"])
-            self.assertEqual(latent_summary["schema_errors"], [])
-            self.assertEqual(latent_summary["handoff_count"], 2)
-            self.assertGreater(latent_summary["injection_deltas"]["plan->implement"], 0.0)
-            self.assertGreater(latent_summary["injection_deltas"]["implement->review"], 0.0)
-
-            latent_records = [
-                json.loads(line)
-                for line in (latent_out / "handoffs.jsonl").read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-            self.assertEqual(
-                validate_handoff_records(
-                    latent_records,
-                    expected_condition="latent_da",
-                    expected_transitions=run_exp0.TRANSITIONS,
-                ),
-                [],
-            )
-            for rec in latent_records:
-                self.assertEqual(rec["text_handoff"], LATENT_STUB_TEXT)
-                self.assertIsInstance(rec["latent_shape"], list)
-                self.assertEqual(rec["latent_shape"][0], 3)
-                self.assertTrue(math.isfinite(rec["latent_norm"]))
-                self.assertGreater(rec["latent_norm"], 0.0)
-                self.assertTrue(math.isfinite(rec["cos_in_out"]))
-
-        after_fixture = _snapshot_tree(run_exp0.GOLDEN_REPO_DIR)
-        self.assertEqual(before_fixture, after_fixture, "golden fixture must never be mutated")
-
-    def test_every_role_prompt_lists_the_tools_in_both_arms(self) -> None:
-        for condition in ("text_da", "latent_da"):
-            prompts: list[str] = []
-
-            def record(*args, **kwargs):
-                result = original(*args, **kwargs)
-                prompts.append(result.llm_output["rendered_prompt"])
-                return result
-
-            original = run_exp0.generate_bound
-            with self.subTest(condition=condition), tempfile.TemporaryDirectory() as tmp:
-                with mock.patch.object(run_exp0, "generate_bound", record):
-                    run_exp0.run_exp0(
-                        condition, smoke=True, output_dir=pathlib.Path(tmp), latent_steps=2, max_new_tokens=2
-                    )
-                self.assertEqual(len(prompts), len(run_exp0.ROLES))
-                for prompt in prompts:
-                    for tool in run_exp0.TOOL_NAMES:
-                        self.assertIn(f'"name": "{tool}"', prompt)
+class RunnerTests(unittest.TestCase):
+    def test_arms_differ_only_in_delegation_backend(self) -> None:
+        text, latent = (run_exp0.build_graph_config(c) for c in run_exp0.CONDITIONS)
+        self.assertEqual({k for k in text if text[k] != latent[k]}, {"delegation_backend"})
 
     def test_sandboxed_env_strips_secrets_and_runs_golden_tests(self) -> None:
         os.environ["RMAS_FAKE_API_SECRET_TOKEN"] = "super-secret-value"
@@ -197,48 +54,87 @@ class Exp0HarnessTests(unittest.TestCase):
         finally:
             os.environ.pop("RMAS_FAKE_API_SECRET_TOKEN", None)
 
-    def test_validate_handoff_records_rejects_invalid_entries(self) -> None:
-        bad_text = [
-            {
-                "run_id": "r1",
-                "task_id": "t1",
-                "condition": "text_da",
-                "source_role": "plan",
-                "target_role": "implement",
-                "handoff_index": 0,
-                "text_handoff": "   ",
-                "latent_shape": None,
-                "latent_norm": None,
-                "cos_in_out": None,
-                "prompt_tokens": 5,
-                "completion_tokens": 3,
-                "wall_clock_seconds": 0.1,
-                "gpu_seconds": None,
-                "error": None,
-            }
-        ]
-        self.assertTrue(validate_handoff_records(bad_text, expected_condition="text_da"))
 
-        bad_latent = [
-            {
-                "run_id": "r1",
-                "task_id": "t1",
-                "condition": "latent_da",
-                "source_role": "plan",
-                "target_role": "implement",
-                "handoff_index": 0,
-                "text_handoff": LATENT_STUB_TEXT,
-                "latent_shape": [4, 32],
-                "latent_norm": 1.0,
-                "cos_in_out": float("nan"),
-                "prompt_tokens": 5,
-                "completion_tokens": 3,
-                "wall_clock_seconds": 0.1,
-                "gpu_seconds": None,
-                "error": None,
-            }
-        ]
-        self.assertTrue(validate_handoff_records(bad_latent, expected_condition="latent_da"))
+@unittest.skipUnless(HAS_DEEPAGENTS, "deepagents is not installed")
+class GraphTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Import before `_run` patches the renderer, or the middleware would bind the patched one.
+        import deepagents_latent.graph  # noqa: F401
+
+        tmp = tempfile.TemporaryDirectory(prefix="exp0_test_")
+        self.addCleanup(tmp.cleanup)
+        self.out = pathlib.Path(tmp.name)
+
+    def _run(self, condition: str, **kwargs) -> tuple[dict, list[dict], list[str]]:
+        """Run one arm. Returns its summary, its handoff records and every prompt a model saw."""
+        prompts: list[str] = []
+
+        def record(*args, **kw):
+            prompts.append(render(*args, **kw))
+            return prompts[-1]
+
+        render = hf_chat_model.render_prompt_text
+        with mock.patch.object(hf_chat_model, "render_prompt_text", record):
+            summary = run_exp0.run_exp0(condition, smoke=True, output_dir=self.out / condition, **kwargs)
+        lines = (self.out / condition / "handoffs.jsonl").read_text(encoding="utf-8").splitlines()
+        return summary, [json.loads(line) for line in lines], prompts
+
+    def test_both_arms_complete_with_valid_logs(self) -> None:
+        before = run_exp0.hash_fixture(run_exp0.GOLDEN_REPO_DIR)
+        runs = {c: self._run(c, latent_steps=3) for c in run_exp0.CONDITIONS}
+        for condition, (summary, records, _) in runs.items():
+            with self.subTest(condition):
+                self.assertIsNone(summary["crash"])
+                self.assertEqual(summary["schema_errors"], [])
+                self.assertTrue(summary["test_result"]["passed"])
+                self.assertEqual(summary["diff_changed_files"], ["srcpkg/report.py", "srcpkg/stats.py"])
+                self.assertEqual([r["round_index"] for r in records], [0, 1])
+                self.assertEqual({r["fixture_hash"] for r in records}, {before})
+                self.assertIn("mebibytes per second", records[0]["text_handoff"])
+        self.assertEqual(run_exp0.hash_fixture(run_exp0.GOLDEN_REPO_DIR), before)
+
+        text_records, latent_records = runs["text_da"][1], runs["latent_da"][1]
+        for record in text_records:
+            self.assertEqual(record["text_handoff_seen_by_receiver"], record["text_handoff"])
+        for record in latent_records:
+            self.assertEqual(record["text_handoff_seen_by_receiver"], LATENT_STUB_TEXT)
+            self.assertEqual(record["outer_link_key"], "outer_2s")
+            saved = torch.load(self.out / "latent_da" / record["latent_artifact_path"], weights_only=True)
+            self.assertEqual(list(saved.shape), [3, 48])
+
+    def test_arms_give_the_models_the_same_prompts_except_the_handoff(self) -> None:
+        text, latent = (self._run(c, latent_steps=2)[2] for c in run_exp0.CONDITIONS)
+        self.assertEqual(len(text), len(latent))
+        for prompt in text:
+            self.assertIn('"name": "run_tests"', prompt)
+            self.assertIn('"name": "edit_file"', prompt)
+        orchestrator = [i for i, p in enumerate(text) if '"name": "task"' in p]
+        self.assertEqual(len(orchestrator), 4)
+        for index, (a, b) in enumerate(zip(text, latent)):
+            if index not in orchestrator[1:]:
+                self.assertEqual(a, b)
+        # Round two still carries the first bundle, as the text arm still carries the first message.
+        self.assertEqual([latent[i].count(hf_chat_model.LATENT_SLOT) for i in orchestrator], [0, 1, 2, 2])
+        for handoff in ("Added throughput_mib_s, in mebibytes", "summarize() now reports"):
+            self.assertIn(handoff, text[orchestrator[-1]])
+            self.assertFalse(any(handoff in latent[i] for i in orchestrator))
+        # The default Deep Agents subagent would be an unlogged route.
+        self.assertIn("\\n- worker: ", text[0])
+        self.assertNotIn("\\n- general-purpose: ", text[0])
+
+    def test_failed_delegation_keeps_the_logs(self) -> None:
+        with mock.patch(
+            "deepagents_latent.latent_backend.LatentRecursiveBackend.produce_handoff",
+            side_effect=FloatingPointError("NaN in rollout"),
+        ):
+            summary, records, _ = self._run("latent_da")
+        self.assertEqual(summary["crash"]["type"], "FloatingPointError")
+        self.assertEqual(records[0]["error"]["type"], "FloatingPointError")
+
+    def test_model_call_limit_ends_the_run(self) -> None:
+        summary, records, _ = self._run("text_da", max_model_calls=2)
+        self.assertIsNone(summary["crash"])
+        self.assertLessEqual(len(records), 2)
 
 
 if __name__ == "__main__":
