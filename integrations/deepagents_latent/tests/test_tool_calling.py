@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import unittest
 
-from deepagents_latent.tool_calling import extract_tool_calls, format_tools
+from deepagents_latent.tool_calling import extract_tool_calls, format_tools, lc_messages_to_hf
 
 
 class ExtractToolCallsTests(unittest.TestCase):
@@ -117,6 +117,48 @@ class FormatToolsTests(unittest.TestCase):
         formatted = format_tools([good_tool, object()])
         self.assertEqual(len(formatted), 1)
         self.assertEqual(formatted[0]["function"]["name"], "good_tool")
+
+
+class QwenXmlFormatTests(unittest.TestCase):
+    """Qwen3.5, the Binding A orchestrator, writes calls as XML rather than JSON."""
+
+    TOOLS = [
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"file_path": {"type": "string"}, "limit": {"type": "integer"}},
+                },
+            },
+        }
+    ]
+
+    def test_parses_multiline_and_typed_parameters(self):
+        text = (
+            "Reading.\n<tool_call>\n<function=read_file>\n<parameter=file_path>\n12\n  b\n</parameter>\n"
+            "<parameter=limit>\n3\n</parameter>\n</function>\n</tool_call>"
+        )
+        content, calls = extract_tool_calls(text, self.TOOLS)
+        self.assertEqual(content, "Reading.")
+        self.assertEqual([(c["name"], c["args"]) for c in calls], [("read_file", {"file_path": "12\n  b", "limit": 3})])
+
+    def test_malformed_xml_call_is_dropped(self):
+        self.assertEqual(extract_tool_calls("ok <tool_call><function=read_file></tool_call>"), ("ok", []))
+
+
+class ToolHistoryTests(unittest.TestCase):
+    def test_earlier_tool_calls_stay_in_the_history(self):
+        class Message:
+            type = "ai"
+            text = ""
+            tool_calls = [{"name": "ls", "args": {"path": "/"}, "id": "1"}]
+
+        (message,) = lc_messages_to_hf([Message()])
+        self.assertEqual(
+            message["tool_calls"], [{"type": "function", "function": {"name": "ls", "arguments": {"path": "/"}}}]
+        )
 
 
 if __name__ == "__main__":

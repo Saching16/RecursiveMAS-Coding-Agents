@@ -61,6 +61,8 @@ except ImportError:
     _lc_convert_to_openai_tool = None
 
 TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+XML_FUNCTION_RE = re.compile(r"<function=([^>\n]+)>(.*)</function>", re.DOTALL)
+XML_PARAMETER_RE = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.DOTALL)
 
 
 def _annotation_to_json_schema(annotation: Any) -> dict[str, Any]:
@@ -164,10 +166,23 @@ def _fallback_convert_to_openai_tool(tool: Any) -> dict[str, Any]:
     }
 
 
-def lc_messages_to_hf(messages: list[BaseMessage]) -> list[dict[str, str]]:
-    """LangChain messages -> the role/content dicts `apply_chat_template` wants."""
+def lc_messages_to_hf(messages: list[BaseMessage]) -> list[dict[str, Any]]:
+    """LangChain messages -> the message dicts `apply_chat_template` wants.
+
+    Earlier tool calls are passed as structured `tool_calls`, so each checkpoint's
+    template renders them in the format that model was trained on.
+    """
     role_map = {"human": "user", "ai": "assistant", "system": "system", "tool": "tool"}
-    return [{"role": role_map.get(m.type, m.type), "content": m.text} for m in messages]
+    converted: list[dict[str, Any]] = []
+    for m in messages:
+        msg: dict[str, Any] = {"role": role_map.get(m.type, m.type), "content": m.text}
+        calls = getattr(m, "tool_calls", None)
+        if calls:
+            msg["tool_calls"] = [
+                {"type": "function", "function": {"name": c["name"], "arguments": c["args"]}} for c in calls
+            ]
+        converted.append(msg)
+    return converted
 
 
 def format_tools(
@@ -190,24 +205,60 @@ def format_tools(
     return formatted or None
 
 
-def extract_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
+def _parse_xml_call(body: str, tools: Sequence[dict[str, Any]] | None) -> dict[str, Any] | None:
+    """Parse Qwen3.5's `<function=name><parameter=key>value</parameter></function>` call body.
+
+    Values arrive as bare text. Those whose schema type is not a string are decoded as JSON.
+    """
+    match = XML_FUNCTION_RE.search(body)
+    if match is None:
+        return None
+    name = match.group(1).strip()
+    properties: dict[str, Any] = {}
+    for tool in tools or ():
+        if tool["function"]["name"] == name:
+            properties = tool["function"].get("parameters", {}).get("properties", {})
+    args: dict[str, Any] = {}
+    for key, raw in XML_PARAMETER_RE.findall(match.group(2)):
+        value: Any = raw
+        if properties.get(key, {}).get("type", "string") != "string":
+            try:
+                value = json.loads(raw.strip().lower() if raw.strip() in ("True", "False") else raw)
+            except json.JSONDecodeError:
+                value = raw
+        args[key] = value
+    return {"name": name, "arguments": args}
+
+
+def _parse_json_call(body: str) -> dict[str, Any] | None:
+    try:
+        parsed = json.loads(body)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) and "name" in parsed else None
+
+
+def extract_tool_calls(
+    text: str, tools: Sequence[dict[str, Any]] | None = None
+) -> tuple[str, list[dict[str, Any]]]:
     """Split raw generated text into visible content and LangChain `ToolCall`s.
 
-    A block that isn't valid JSON, or is valid JSON missing `name`, is
-    dropped rather than raising. Malformed tool calls are a real failure
-    mode under sampling, and one shouldn't take down an otherwise usable
-    response — the surrounding text is still worth returning.
+    The two Binding A checkpoints use different formats inside `<tool_call>`: JSON for
+    Qwen2.5-Coder and XML for Qwen3.5. Both are accepted. `tools` (the formatted
+    schemas) is only used to decode non-string XML values.
+
+    A malformed block is dropped rather than raising. Malformed tool calls are a
+    real failure mode under sampling, and one shouldn't take down an otherwise
+    usable response — the surrounding text is still worth returning.
 
     Returns `(content, tool_calls)` where `content` has the `<tool_call>`
     blocks stripped out.
     """
     tool_calls: list[dict[str, Any]] = []
     for match in TOOL_CALL_RE.finditer(text):
-        try:
-            parsed = json.loads(match.group(1))
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(parsed, dict) or "name" not in parsed:
+        body = match.group(1)
+        parsed = _parse_xml_call(body, tools) if body.startswith("<function=") else _parse_json_call(body)
+        if parsed is None:
             continue
         args = parsed.get("arguments", {})
         tool_calls.append(
