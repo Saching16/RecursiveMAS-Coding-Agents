@@ -29,6 +29,7 @@ from .instrumentation import CallRecord, RunMetrics
 from .tool_calling import extract_tool_calls, format_tools, lc_messages_to_hf
 
 LATENT_SLOT = "<|latent_handoff|>"
+OUTPUT_PREVIEW_CHARS = 300
 LOCAL_PROVIDER = "recursivemas_local"
 
 try:
@@ -475,6 +476,7 @@ class _LocalHFChatModelCore:
     device: str
     metrics: RunMetrics | None
     slot_marker: str
+    role: str
 
     @property
     def _llm_type(self) -> str:
@@ -638,6 +640,9 @@ class _LocalHFChatModelCore:
                     latent_steps=latent_steps,
                     forward_passes=1 + completion_tokens,
                     wall_seconds=wall_seconds,
+                    agent=self.role,
+                    tool_calls=[c["name"] for c in tool_calls],
+                    output_preview=raw_text[:OUTPUT_PREVIEW_CHARS],
                 )
             )
 
@@ -678,6 +683,7 @@ if HAS_LANGCHAIN_CORE and _LCBaseChatModel is not None:
         device: str = "cpu"
         metrics: Any = None
         slot_marker: str = LATENT_SLOT
+        role: str = ""
 
         def bind_tools(
             self,
@@ -722,6 +728,7 @@ else:
             device: str = "cpu",
             metrics: RunMetrics | None = None,
             slot_marker: str = LATENT_SLOT,
+            role: str = "",
         ) -> None:
             self.model = model
             self.tokenizer = tokenizer
@@ -731,6 +738,7 @@ else:
             self.device = device
             self.metrics = metrics
             self.slot_marker = slot_marker
+            self.role = role
 
         def bind(self, **kwargs: Any) -> _BoundChatModel:
             return _BoundChatModel(self, kwargs)

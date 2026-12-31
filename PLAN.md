@@ -81,10 +81,12 @@ the project did not wait on them. Compute is a RunPod pod; the ROCm notes are
 retained at the end of this section for if those credits land, since the code is
 device-agnostic and would run unmodified.
 
-**Live pod:** `latent-delegation-gate0` / `xr8mzs5tq7zjm6`, RTX 4090 24 GB,
-SECURE tier **$0.74/hr**, EU-RO-1, network volume `mnfmb0n80m` at `/workspace`.
-Currently **stopped** (`EXITED`) — GPU released, resumable with `start`.
-Community-tier 4090s were $0.34/hr but had no stock.
+**Live pod (Exp 0 runs 2–3, 2026-12-31):** `latent-delegation-exp0` / `j7apzhfiad4z7i`,
+RTX 4090 24 GB, SECURE tier **$0.89/hr**, EUR-IS-2, global volume
+`cmudbxara000007l5g8kqff35` at `/workspace` (results only, see the traps below).
+The Gate 0 pod `latent-delegation-gate0` / `xr8mzs5tq7zjm6` (EU-RO-1, network volume
+`mnfmb0n80m`) is stopped and could not restart: a stopped pod only restarts on its own
+host, and that host's GPU was taken. Community-tier 4090s were $0.34/hr but had no stock.
 
 **Verified environment** (run note: `integrations/deepagents_latent/runs/gate0-20260923T002604Z.md`):
 
@@ -101,7 +103,8 @@ The `torch==2.9.0` pin resolved to `2.9.0+cu128` on a CUDA-13.0 host driver
 without an explicit wheel tag: a newer driver runs an older runtime, so no
 `--cuda` override was needed.
 
-**Checkpoints already on the volume — 9.7 GB, do not re-download:**
+**Checkpoints — 9.7 GB.** On the Gate 0 pod they lived on the network volume. On a
+global volume, download them to local disk on each new pod instead (~25 s; see the traps):
 
 | Repo | Size |
 |---|---|
@@ -110,8 +113,8 @@ without an explicit wheel tag: a newer driver runs an older runtime, so no
 | `Mixture-Outerlinks` | 322 M |
 
 Fetched with three targeted `snapshot_repo` calls (`inference/hf_resolver.py:11`), not
-`resolve_mas_paths` — see §2. Set `HF_HOME=/workspace/hf-cache` or they
-re-download to container disk.
+`resolve_mas_paths` — see §2. Set `HF_HOME` to wherever the cache lives
+(`/opt/hf-cache` on local disk for Exp 0 run 2) or they re-download.
 
 #### Binding A model facts (read from `config.json`, 2026-09-23)
 
@@ -142,6 +145,19 @@ Three consequences:
    tokenizer**, since the budget being controlled for is what arrives in the
    receiver's context — and the latent bundle is `latent_steps` rows in the
    receiver's embedding space, which is the matching unit.
+
+#### Three traps found the hard way on 2026-12-31 (Exp 0 run 2)
+
+- **Never use a global volume as the HF cache.** It is object-backed: no hard links,
+  atomic rename or permission bits. On a fresh mount from a new pod, every snapshot
+  symlink in both model repos read back as an empty regular file, and Gate 0.4 crashed
+  with a `JSONDecodeError`. Keep results there, and put weights on local disk.
+- **A read-only HF cache breaks the loader.** `inference/modeling.py:_maybe_build_plain_model_view`
+  writes `_plain_model_view/` into each model snapshot on first load. If the agent user
+  cannot write the cache, build those views once as root by calling the same function,
+  then make the cache read-only again. The function returns early when the view exists.
+- **`/etc/rp_environment` is world-readable on new pods and holds `RUNPOD_API_KEY`.**
+  `chmod 600` it before running model-written code as the unprivileged user.
 
 #### Two traps found the hard way on 2026-09-23
 

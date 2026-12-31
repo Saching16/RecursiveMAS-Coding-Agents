@@ -509,6 +509,7 @@ class LatentRecursiveBackend:
                     latent_steps=steps,
                     forward_passes=1 + steps,
                     wall_seconds=wall_seconds,
+                    agent=source_role,
                 )
             )
 
@@ -661,6 +662,7 @@ class LatentRecursiveBackend:
                     latent_steps=bundle.latent_steps,
                     forward_passes=1 + int(new_tokens.numel()),
                     wall_seconds=wall_seconds,
+                    agent=target_role,
                 )
             )
 

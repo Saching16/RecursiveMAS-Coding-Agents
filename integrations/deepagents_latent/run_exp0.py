@@ -86,6 +86,9 @@ def build_graph_config(condition: str, *, max_model_calls: int = 16) -> dict[str
         "custom_tools": ["run_tests"],
         # The orchestrator cannot read or edit files, so `task` is its only route to the repository.
         "orchestrator_tools": ["task", "run_tests"],
+        # Until the worker has returned once, `task` is the orchestrator's only tool. Otherwise the
+        # 2B orchestrator calls `run_tests` on every turn and never delegates (Exp 0 run 2).
+        "orchestrator_tools_before_handoff": ["task"],
         "max_model_calls": max_model_calls,
         "test_command": "python3 -m unittest discover -s tests -t .",
         "delegation_backend": "text" if condition == "text_da" else "latent",
@@ -309,6 +312,7 @@ def _build_models(
             "max_new_tokens": max_new_tokens,
             "device": str(endpoint.device),
             "metrics": metrics,
+            "role": role,
             # Deep Agents compacts long conversations relative to this limit.
             "profile": {"max_input_tokens": endpoint.model.config.max_position_embeddings},
         }

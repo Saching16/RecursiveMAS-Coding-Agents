@@ -24,22 +24,36 @@ register_harness_profile(
 )
 
 
-class ToolAllowlistMiddleware(AgentMiddleware):
-    """Shows the model only the allowed tools, and rejects calls to any other."""
+def _has_delegated(state: Any) -> bool:
+    """True once a `task` call has returned, i.e. the first handoff is in the conversation."""
+    return any(isinstance(m, ToolMessage) and m.name == "task" for m in state.get("messages", ()))
 
-    def __init__(self, allowed: Sequence[str]) -> None:
+
+class ToolAllowlistMiddleware(AgentMiddleware):
+    """Shows the model only the allowed tools, and rejects calls to any other.
+
+    With `before_first_handoff`, only those tools are allowed until a `task` call has returned.
+    """
+
+    def __init__(self, allowed: Sequence[str], *, before_first_handoff: Sequence[str] | None = None) -> None:
         super().__init__()
         self._allowed = frozenset(allowed)
+        self._before = self._allowed if before_first_handoff is None else frozenset(before_first_handoff)
+
+    def _allowed_now(self, state: Any) -> frozenset[str]:
+        return self._allowed if _has_delegated(state) else self._before
 
     def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
-        return handler(request.override(tools=[t for t in request.tools if t.name in self._allowed]))
+        allowed = self._allowed_now(request.state)
+        return handler(request.override(tools=[t for t in request.tools if t.name in allowed]))
 
     def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
         call = request.tool_call
-        if call["name"] in self._allowed:
+        allowed = self._allowed_now(request.state)
+        if call["name"] in allowed:
             return handler(request)
         return ToolMessage(
-            f"{call['name']} is not available. Available tools: {', '.join(sorted(self._allowed))}.",
+            f"{call['name']} is not available. Available tools: {', '.join(sorted(allowed))}.",
             tool_call_id=call["id"],
             name=call["name"],
             status="error",
@@ -67,7 +81,10 @@ def build_graph(
         backend=FilesystemBackend(root_dir=workspace, virtual_mode=True),
         middleware=[
             ModelCallLimitMiddleware(run_limit=limit),
-            ToolAllowlistMiddleware(config["orchestrator_tools"]),
+            ToolAllowlistMiddleware(
+                config["orchestrator_tools"],
+                before_first_handoff=config.get("orchestrator_tools_before_handoff"),
+            ),
             OrchestratorHandoffMiddleware(log, latent=latent, output_dir=output_dir),
         ],
         subagents=[

@@ -44,6 +44,12 @@ class CallRecord:
     latent_steps: int
     forward_passes: int
     wall_seconds: float
+    agent: str = ""
+    """Role of the model that made the call (`orchestrator` or `worker`)."""
+    tool_calls: list[str] = field(default_factory=list)
+    """Names of the tool calls parsed from the output, in order."""
+    output_preview: str = ""
+    """Start of the raw decoded output, so an unparsed or repeated call is visible in the log."""
 
 
 @dataclass

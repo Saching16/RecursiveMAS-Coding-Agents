@@ -92,6 +92,10 @@ class GraphTests(unittest.TestCase):
                 self.assertEqual([r["round_index"] for r in records], [0, 1])
                 self.assertEqual({r["fixture_hash"] for r in records}, {before})
                 self.assertIn("mebibytes per second", records[0]["text_handoff"])
+                calls = summary["metrics"]["calls"]
+                self.assertEqual((calls[0]["agent"], calls[0]["tool_calls"]), ("orchestrator", ["task"]))
+                self.assertEqual({c["agent"] for c in calls}, {"orchestrator", "worker"})
+                self.assertTrue(all(c["output_preview"] for c in calls if c["kind"] == "generate"))
         self.assertEqual(run_exp0.hash_fixture(run_exp0.GOLDEN_REPO_DIR), before)
 
         text_records, latent_records = runs["text_da"][1], runs["latent_da"][1]
@@ -108,7 +112,8 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(len(text), len(latent))
         orchestrator = [i for i, p in enumerate(text) if '"name": "task"' in p]
         for index, prompt in enumerate(text):
-            self.assertIn('"name": "run_tests"', prompt)
+            # Until the worker has returned, `task` is the orchestrator's only tool.
+            self.assertEqual('"name": "run_tests"' in prompt, index != orchestrator[0])
             self.assertEqual('"name": "edit_file"' in prompt, index not in orchestrator)
         self.assertEqual(len(orchestrator), 4)
         for index, (a, b) in enumerate(zip(text, latent)):
@@ -131,7 +136,7 @@ class GraphTests(unittest.TestCase):
         self.assertFalse(summary["metrics"]["delegated"])
         self.assertFalse(summary["schema_valid"])
 
-    def test_orchestrator_cannot_edit_and_arms_match_until_the_first_handoff(self) -> None:
+    def test_orchestrator_cannot_edit_or_skip_delegation_and_arms_match_until_the_first_handoff(self) -> None:
         edit = "<tool_call>\n<function=edit_file>\n<parameter=file_path>\n/srcpkg/stats.py\n</parameter>\n</function>\n</tool_call>"
         tests = "<tool_call>\n<function=run_tests>\n</function>\n</tool_call>"
         prompts = {}
@@ -141,7 +146,7 @@ class GraphTests(unittest.TestCase):
                 summary, _, prompts[condition] = self._run(condition)
             self.assertIsNone(summary["crash"])
             self.assertEqual(summary["diff_changed_files"], [])
-        self.assertIn("FAILED", prompts["text_da"][1])
+        self.assertIn("run_tests is not available. Available tools: task.", prompts["text_da"][1])
         self.assertIn("edit_file is not available", prompts["text_da"][2])
         self.assertEqual(prompts["text_da"], prompts["latent_da"])
 
