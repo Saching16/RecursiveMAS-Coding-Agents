@@ -25,7 +25,7 @@ class ControlTests(unittest.TestCase):
         return run_controls(self.backend, latent_steps=3, max_new_tokens=4)
 
     def test_gate_passes_when_output_depends_on_the_bundle(self) -> None:
-        report = self._run(lambda embeds: (embeds.double().sum() * 1e6).long().abs().remainder(200).reshape(1, 1) + 3)
+        report = self._run(lambda embeds: (embeds.double().abs().sum() * 1e6).long().abs().remainder(200).reshape(1, 1) + 3)
         self.assertGreater(report["divergence_rate_own_vs_shuffled"], 0.5)
         self.assertGreater(report["divergence_rate_own_vs_null"], 0.5)
         self.assertTrue(report["gate_passed"])
