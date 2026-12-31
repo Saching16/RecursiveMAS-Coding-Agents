@@ -86,6 +86,7 @@ class GraphTests(unittest.TestCase):
             with self.subTest(condition):
                 self.assertIsNone(summary["crash"])
                 self.assertEqual(summary["schema_errors"], [])
+                self.assertTrue(summary["metrics"]["delegated"])
                 self.assertTrue(summary["test_result"]["passed"])
                 self.assertEqual(summary["diff_changed_files"], ["srcpkg/report.py", "srcpkg/stats.py"])
                 self.assertEqual([r["round_index"] for r in records], [0, 1])
@@ -121,6 +122,14 @@ class GraphTests(unittest.TestCase):
         # The default Deep Agents subagent would be an unlogged route.
         self.assertIn("\\n- worker: ", text[0])
         self.assertNotIn("\\n- general-purpose: ", text[0])
+
+    def test_run_without_a_task_call_is_not_reported_as_delegated(self) -> None:
+        scripts = {"orchestrator": ["I finished without the worker."], "worker": []}
+        with mock.patch("deepagents_latent.smoke_models.golden_scripts", return_value=scripts):
+            summary, records, _ = self._run("text_da")
+        self.assertEqual(records, [])
+        self.assertFalse(summary["metrics"]["delegated"])
+        self.assertFalse(summary["schema_valid"])
 
     def test_failed_delegation_keeps_the_logs(self) -> None:
         with mock.patch(

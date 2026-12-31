@@ -350,7 +350,7 @@ def run_exp0(
         backend = LatentRecursiveBackend.from_binding_a_checkpoints(
             device=device, dtype=dtype, outer_dtype=outer_dtype, latent_steps=steps, seed=seed
         )
-    metrics = RunMetrics(arm="Latent-DA" if latent else "Text-DA", task_id=task_id, delegated=True)
+    metrics = RunMetrics(arm="Latent-DA" if latent else "Text-DA", task_id=task_id)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"exp0_{condition}_"))
     try:
@@ -401,6 +401,7 @@ def run_exp0(
         metrics.wall_seconds = time.perf_counter() - started
         metrics.correct = bool(test_result["passed"])
         metrics.final_answer = final_answer[:300]
+        metrics.delegated = bool(log.records)
 
         schema_errors = validate_handoff_records(
             [asdict(r) for r in log.records],
