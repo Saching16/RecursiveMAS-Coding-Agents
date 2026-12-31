@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -83,6 +84,8 @@ def build_graph_config(condition: str, *, max_model_calls: int = 16) -> dict[str
         "prompts": dict(ROLE_PROMPTS),
         "worker_description": WORKER_DESCRIPTION,
         "custom_tools": ["run_tests"],
+        # The orchestrator cannot read or edit files, so `task` is its only route to the repository.
+        "orchestrator_tools": ["task", "run_tests"],
         "max_model_calls": max_model_calls,
         "test_command": "python3 -m unittest discover -s tests -t .",
         "delegation_backend": "text" if condition == "text_da" else "latent",
@@ -125,7 +128,10 @@ def _make_run_tests_tool(workspace: Path, timeout_seconds: int) -> Callable[[], 
     def run_tests() -> str:
         """Run the repository test suite and return its result and output."""
         result = run_sandboxed_tests(workspace, timeout_seconds=timeout_seconds)
-        return f"passed: {result['passed']}\n{result['output'][-4000:]}"
+        # The path names the arm and the duration varies. Either would make the arms' prompts differ.
+        output = result["output"].replace(str(workspace.resolve()), "")
+        output = re.sub(r"(Ran \d+ tests?) in [\d.]+s", r"\1", output)
+        return f"passed: {result['passed']}\n{output[-4000:]}"
 
     return run_tests
 
@@ -350,7 +356,7 @@ def run_exp0(
         backend = LatentRecursiveBackend.from_binding_a_checkpoints(
             device=device, dtype=dtype, outer_dtype=outer_dtype, latent_steps=steps, seed=seed
         )
-    metrics = RunMetrics(arm="Latent-DA" if latent else "Text-DA", task_id=task_id, delegated=True)
+    metrics = RunMetrics(arm="Latent-DA" if latent else "Text-DA", task_id=task_id)
 
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"exp0_{condition}_"))
     try:
@@ -401,6 +407,7 @@ def run_exp0(
         metrics.wall_seconds = time.perf_counter() - started
         metrics.correct = bool(test_result["passed"])
         metrics.final_answer = final_answer[:300]
+        metrics.delegated = bool(log.records)
 
         schema_errors = validate_handoff_records(
             [asdict(r) for r in log.records],

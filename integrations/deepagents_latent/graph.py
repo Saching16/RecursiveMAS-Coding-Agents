@@ -9,7 +9,8 @@ from typing import Any
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
 from deepagents.profiles import GeneralPurposeSubagentProfile, HarnessProfile, register_harness_profile
-from langchain.agents.middleware import ModelCallLimitMiddleware
+from langchain.agents.middleware import AgentMiddleware, ModelCallLimitMiddleware
+from langchain_core.messages import ToolMessage
 
 from .handoff_log import HandoffLog
 from .hf_chat_model import LOCAL_PROVIDER, LocalHFChatModel
@@ -21,6 +22,28 @@ from .latent_middleware import OrchestratorHandoffMiddleware, WorkerHandoffMiddl
 register_harness_profile(
     LOCAL_PROVIDER, HarnessProfile(general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False))
 )
+
+
+class ToolAllowlistMiddleware(AgentMiddleware):
+    """Shows the model only the allowed tools, and rejects calls to any other."""
+
+    def __init__(self, allowed: Sequence[str]) -> None:
+        super().__init__()
+        self._allowed = frozenset(allowed)
+
+    def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        return handler(request.override(tools=[t for t in request.tools if t.name in self._allowed]))
+
+    def wrap_tool_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
+        call = request.tool_call
+        if call["name"] in self._allowed:
+            return handler(request)
+        return ToolMessage(
+            f"{call['name']} is not available. Available tools: {', '.join(sorted(self._allowed))}.",
+            tool_call_id=call["id"],
+            name=call["name"],
+            status="error",
+        )
 
 
 def build_graph(
@@ -44,6 +67,7 @@ def build_graph(
         backend=FilesystemBackend(root_dir=workspace, virtual_mode=True),
         middleware=[
             ModelCallLimitMiddleware(run_limit=limit),
+            ToolAllowlistMiddleware(config["orchestrator_tools"]),
             OrchestratorHandoffMiddleware(log, latent=latent, output_dir=output_dir),
         ],
         subagents=[

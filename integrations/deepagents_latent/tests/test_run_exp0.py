@@ -86,6 +86,7 @@ class GraphTests(unittest.TestCase):
             with self.subTest(condition):
                 self.assertIsNone(summary["crash"])
                 self.assertEqual(summary["schema_errors"], [])
+                self.assertTrue(summary["metrics"]["delegated"])
                 self.assertTrue(summary["test_result"]["passed"])
                 self.assertEqual(summary["diff_changed_files"], ["srcpkg/report.py", "srcpkg/stats.py"])
                 self.assertEqual([r["round_index"] for r in records], [0, 1])
@@ -105,10 +106,10 @@ class GraphTests(unittest.TestCase):
     def test_arms_give_the_models_the_same_prompts_except_the_handoff(self) -> None:
         text, latent = (self._run(c, latent_steps=2)[2] for c in run_exp0.CONDITIONS)
         self.assertEqual(len(text), len(latent))
-        for prompt in text:
-            self.assertIn('"name": "run_tests"', prompt)
-            self.assertIn('"name": "edit_file"', prompt)
         orchestrator = [i for i, p in enumerate(text) if '"name": "task"' in p]
+        for index, prompt in enumerate(text):
+            self.assertIn('"name": "run_tests"', prompt)
+            self.assertEqual('"name": "edit_file"' in prompt, index not in orchestrator)
         self.assertEqual(len(orchestrator), 4)
         for index, (a, b) in enumerate(zip(text, latent)):
             if index not in orchestrator[1:]:
@@ -121,6 +122,28 @@ class GraphTests(unittest.TestCase):
         # The default Deep Agents subagent would be an unlogged route.
         self.assertIn("\\n- worker: ", text[0])
         self.assertNotIn("\\n- general-purpose: ", text[0])
+
+    def test_run_without_a_task_call_is_not_reported_as_delegated(self) -> None:
+        scripts = {"orchestrator": ["I finished without the worker."], "worker": []}
+        with mock.patch("deepagents_latent.smoke_models.golden_scripts", return_value=scripts):
+            summary, records, _ = self._run("text_da")
+        self.assertEqual(records, [])
+        self.assertFalse(summary["metrics"]["delegated"])
+        self.assertFalse(summary["schema_valid"])
+
+    def test_orchestrator_cannot_edit_and_arms_match_until_the_first_handoff(self) -> None:
+        edit = "<tool_call>\n<function=edit_file>\n<parameter=file_path>\n/srcpkg/stats.py\n</parameter>\n</function>\n</tool_call>"
+        tests = "<tool_call>\n<function=run_tests>\n</function>\n</tool_call>"
+        prompts = {}
+        for condition in run_exp0.CONDITIONS:
+            scripts = {"orchestrator": [tests, edit, "Done."], "worker": []}
+            with mock.patch("deepagents_latent.smoke_models.golden_scripts", return_value=scripts):
+                summary, _, prompts[condition] = self._run(condition)
+            self.assertIsNone(summary["crash"])
+            self.assertEqual(summary["diff_changed_files"], [])
+        self.assertIn("FAILED", prompts["text_da"][1])
+        self.assertIn("edit_file is not available", prompts["text_da"][2])
+        self.assertEqual(prompts["text_da"], prompts["latent_da"])
 
     def test_failed_delegation_keeps_the_logs(self) -> None:
         with mock.patch(
